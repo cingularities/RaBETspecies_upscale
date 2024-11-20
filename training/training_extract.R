@@ -36,211 +36,28 @@ trainPoints_df <-trainPoints@coords
 #trainPoints <- sp::spTransform(trainPoints, sp::CRS(CHM_2018))
 trainPoints <- vect(trainPoints) #when creating Pointsgons, make sure to create a code column as a double.
 
-#find class column
-trainPoints$Id
-#make column numeric for rasterization
-trainPoints$Id <- as.numeric(trainPoints$Id)
-#creating a raster of classes with similar resolution as training rasters
-
-ptm <- proc.time()
-
-classesPoints <- terra::rasterize(trainPoints, ONAQ_lidar_rgb, field = "Id") 
-
-proc.time() - ptm
-
-names(classesPoints) <- "class"
-
-gc()
 
 
-
-
-###MASK PARALLEL
-#mask training rasters with rasterized training Points
-ptm <- proc.time()
-# Start by defining the function that does the work 
-mask_layer <- function(layer, mask) {
-  masked_layer <- terra::mask(layer, mask)
-  return(masked_layer)
+# Check if the CRS matches and reproject if necessary
+if (!st_crs(trainPoints) == st_crs(ONAQ_lidar_rgb)) {
+  trainPoints <- st_transform(trainPoints, st_crs(ONAQ_lidar_rgb))
 }
 
-# We need the RasterStack to be a list of RasterLayers
-layer_list <- list()
-for (i in 1:nlyr(ONAQ_lidar_rgb)) {
-  layer_list[[i]] <- ONAQ_lidar_rgb[[i]]
-}
+# Extract raster values at point locations
+raster_values <- terra::extract(ONAQ_lidar_rgb, trainPoints, ID = FALSE)
 
-# Set up parallel processing
-num_cores = 4
+# Combine raster values with point attributes
+train_data <- cbind(trainPoints, raster_values)
 
-# Start the cluster
-cl <- makeCluster(num_cores)
+# Ensure the data is in a clean tabular format
+train_data <- st_drop_geometry(train_data) %>% 
+  as_tibble()
 
-# Load required libraries
-clusterEvalQ(cl, {
-  library(sp)
-  library(terra)
-})
+# Inspect the training data
+head(train_data)
 
-# Run the function in parallel
-masked_list <- parallel::parLapply(cl = cl,
-                                   X = layer_list,
-                                   fun = mask_layer,
-                                   mask = classesPoints) 
-
-
-gc()
-
-#ONAQ_lidar_rgb_mask <- raster::stack(masked_list)
-#writeRaster(x = ONAQ_lidar_rgb_mask, filename = "neon_stack.grd", overwrite=TRUE)
-#neon_mask <- raster(x = "neon_stack.grd")
-
-
-
-
-
-
-
-
-# Define a function for masking
-mask_layer <- function(layer_path, mask_path) {
-  # Load the layer and mask from their file paths
-  layer <- rast(layer_path)
-  mask <- rast(mask_path)
-  
-  # Apply the mask
-  masked_layer <- mask(layer, mask)
-  
-  # Save the result to a temporary file
-  output_path <- tempfile(fileext = ".tif")
-  writeRaster(masked_layer, output_path, overwrite = TRUE)
-  
-  return(output_path)  # Return the file path
-}
-
-# Save each layer of the multiband raster to temporary files
-layer_paths <- lapply(1:nlyr(ONAQ_lidar_rgb), function(i) {
-  layer_path <- tempfile(fileext = ".tif")
-  writeRaster(ONAQ_lidar_rgb[[i]], layer_path, overwrite = TRUE)
-  return(layer_path)
-})
-
-# Save the mask to a temporary file
-mask_path <- tempfile(fileext = ".tif")
-writeRaster(classesPoints, mask_path, overwrite = TRUE)
-
-# Set up parallel processing
-num_cores <- detectCores() - 1  # Use available cores minus one
-cl <- makeCluster(num_cores)
-
-# Run the masking function in parallel
-masked_layer_paths <- parLapply(cl = cl,
-                                X = layer_paths,
-                                fun = mask_layer,
-                                mask_path = mask_path)
-
-# Stop the cluster
-stopCluster(cl)
-
-# Load the results into a single SpatRaster
-masked_list <- lapply(masked_layer_paths, rast)
-masked_raster <- rast(masked_list)  # Combine into a single raster
-
-
-
-
-
-
-
-
-
-
-ONAQ_lidar_rgb_mask <- c(masked_list)
-gc()
-trainingstack_indices <- addLayer(ONAQ_lidar_rgb_mask, classesPoints) 
-gc()
-
-
-trainData_indices <- getValues(trainingstack_indices)
-
-
-stopCluster(cl)
-
-
-trainData_indices <- as.data.frame(trainData_indices) %>% na.omit()
-gc()
-
-trainData_indices$class <- as.factor(trainData_indices$class)
-gc()
-
-trainData_indices$class
-#writeRaster(trainingstack_indices, filename ="trainingstack_indices_MNDWI.tif" )
-
-write.csv(trainData_indices, file= "ONAQ_trainingindices_111924.csv")
-# Shut the cluster off 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+# Save the training data to a CSV for further use
+write.csv(train_data, "//snow/projects/RaBET_CLN/RaBET_species/RESULTS/ONAQ/FinalOutputs/ONAQ_training_data_111924.csv", row.names = FALSE)
 
 
 
