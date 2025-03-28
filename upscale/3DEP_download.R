@@ -102,6 +102,7 @@ for (bbox in bbox_list) {
 
 
 
+options(timeout = 5000)  # Set timeout to 120 seconds
 
 # Download all LiDAR files
 for (item in tnm_data$items) {
