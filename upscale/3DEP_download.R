@@ -68,7 +68,7 @@ bbox_list <- lapply(1:nrow(grid), function(i) {
 print("Grid creation complete!")
 
 # Output directory for LAS/LAZ files
-output_dir <- "//snow/projects/RaBET_CLN/RaBET_upscale/41/"
+output_dir <- "//snow/projects/RaBET_CLN/RaBET_upscale/41/41_subset"
 dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
 
 
