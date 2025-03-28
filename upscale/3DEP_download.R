@@ -59,6 +59,8 @@ print("Grid creation complete!")
 
 
 
+
+
 # Convert bounding boxes to API-friendly format
 bbox_list <- lapply(1:nrow(grid), function(i) {
   bbox <- st_bbox(grid[i, ])
@@ -71,87 +73,66 @@ print("Grid creation complete!")
 output_dir <- "//snow/projects/RaBET_CLN/RaBET_upscale/41/41_subset"
 dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
 
-
-
-
-
-
-
-# Loop through the list of bounding boxes
-for (bbox in bbox_list) {
-  # Construct API URL directly in the correct format
-  url <- paste0("https://tnmaccess.nationalmap.gov/api/v1/products?bbox=", bbox, 
-                "&datasets=Lidar%20Point%20Cloud%20%28LPC%29&prodFormats=LAS%2CLAZ&outputFormat=JSON")
-  
-  # Send GET request
-  response <- GET(url)
-  
-  # Check if the request was successful
-  if (status_code(response) == 200) {
-    # Parse the JSON response
-    tnm_data <- content(response, "parsed")
-    
-  } else {
-    # Print out the error message from the API response to understand the issue
-    error_message <- content(response, "text")
-    message("Failed to retrieve data for bbox: ", bbox, "\nError message: ", error_message)
+# Function to download files with retries
+download_with_retry <- function(url, path, retries = 3) {
+  for (i in 1:retries) {
+    tryCatch({
+      print(paste("Attempt", i, "- Downloading:", url))
+      download.file(url, destfile = path, mode = "wb", timeout = 5000)
+      return(TRUE)  # Success
+    }, error = function(e) {
+      print(paste("Download failed on attempt", i, ":", e$message))
+    })
   }
+  return(FALSE)  # Failed after retries
 }
 
+# Loop over each bounding box and make API request
+tnm_url <- "https://tnmaccess.nationalmap.gov/api/v1/products"
 
-
-
-
-options(timeout = 5000)  # Set timeout to 120 seconds
-
-# Download all LiDAR files
-for (item in tnm_data$items) {
-  file_url <- item$downloadURL
-  file_name <- basename(file_url)
-  file_path <- file.path(output_dir, file_name)
+for (bbox_str in bbox_list) {
+  print(paste("Querying TNM API for bounding box:", bbox_str))
   
-  if (!file.exists(file_path)) {  # Skip if already downloaded
-    success <- download.file(file_url, file_path)
-    if (!success) {
-      print(paste("Failed to download:", file_url))
+  query_params <- list(
+    bbox = bbox_str,
+    datasets = "Lidar Point Cloud (LPC)",
+    outputFormat = "JSON",
+    max = 10000  # Increase result limit per page
+  )
+  
+  response <- GET(tnm_url, query = query_params)
+  
+  # Check response
+  if (http_status(response)$category != "Success") {
+    print(paste("API request failed for bbox:", bbox_str, "-", http_status(response)$message))
+    next
+  }
+  
+  # Parse JSON response
+  tnm_data <- content(response, "parsed")
+  
+  # Check if LiDAR data exists
+  if (is.null(tnm_data$items) || length(tnm_data$items) == 0) {
+    print(paste("No LiDAR data found for bbox:", bbox_str))
+    next
+  }
+  
+  # Download all LiDAR files
+  for (item in tnm_data$items) {
+    file_url <- item$downloadURL
+    file_name <- basename(file_url)
+    file_path <- file.path(output_dir, file_name)
+    
+    if (!file.exists(file_path)) {  # Skip if already downloaded
+      success <- download_with_retry(file_url, file_path)
+      if (!success) {
+        print(paste("Failed to download:", file_url))
+      }
+    } else {
+      print(paste("File already exists:", file_path))
     }
-  } else {
-    print(paste("File already exists:", file_path))
-  }}
-
-
-
-print("Download process completed!")  
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+  }
+}
 
 
 
