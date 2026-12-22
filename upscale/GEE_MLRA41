@@ -1,0 +1,3841 @@
+//Written by Cynthia L. Norton
+//RaBET Methodology Automation
+
+// ======================= SETTINGS (revised 2026-10-22) =======================
+// Canopy-height window (minimum height kept) for each source.
+// DEFAULT = your original values: UAV 0.5 m, SkySkopes 0.5 m, 3DEP + upscaled 0.9 m.
+// To use one window for all sources instead, set all three to the same value (e.g. 0.7).
+// Whatever you use, the manuscript should state these values.
+var CHM_MIN_UAV  = 0.7;
+var CHM_MIN_SKY  = 0.7;
+var CHM_MIN_3DEP = 0.7;
+var CHM_MAX = 3;
+// true = drop reference points inside validation1-5 from 3DEP-only training so
+// that its per-area accuracy is independent (this changes the 3DEP model results).
+var HOLD_OUT_VALIDATION_AREAS = false;
+// Upscaling label clean-up. DEFAULT = off (your original approach). Turn on to test.
+// 1) Only take labels where the 3DEP CHM is also inside the height window.
+//    Otherwise a pixel the UAV map calls creosote but where 3DEP sees ~0 m teaches
+//    the 3DEP model that "creosote" can be bare ground.
+var UPSCALE_REQUIRE_3DEP_HEIGHT = false;
+// 2) Drop label pixels on boundaries between two different woody classes
+//    (3 x 3 m window), where UAV 2024 vs NAIP/3DEP misregistration and mixed
+//    pixels make labels least reliable. Shrub-to-bare-ground edges are kept.
+var UPSCALE_PURE_PIXELS = false;
+// ===========================================================================
+
+// ================= ACCURACY TABLE (all models, revised 2026-10-22) =================
+// Every accuracy result (70/30 split, 5-fold CV, independent validation areas)
+// is added to ACCURACY_ROWS and exported together at the end of the script
+// as one CSV: 'All_model_accuracies'.
+// Class codes: 3-class 0=Other, 1=Mesquite, 2=Creosote;
+//              6-class 0=Bare ground & grass, 1=Mesquite, 2=Creosote, 3=Acacia, 4=Rhus, 5=Riparian.
+// Confusion matrix rows = reference, columns = map; PA_i = producer's, UA_i = user's accuracy.
+var ACCURACY_ROWS = [];
+var ACC_COLUMNS = ['model', 'classes', 'method', 'fold', 'validation_area', 'note', 'n_points',
+  'overall_accuracy', 'kappa', 'PA_0', 'PA_1', 'PA_2', 'PA_3', 'PA_4', 'PA_5',
+  'UA_0', 'UA_1', 'UA_2', 'UA_3', 'UA_4', 'UA_5', 'confusion_matrix'];
+
+// One table row from a confusion matrix
+function cmFeature(model, nClasses, method, fold, cm) {
+  cm = ee.ConfusionMatrix(cm);
+  var pa = cm.producersAccuracy().project([0]).toList();
+  var ua = cm.consumersAccuracy().project([1]).toList();
+  var paNames = ee.List.sequence(0, pa.size().subtract(1)).map(function(i) {
+    return ee.String('PA_').cat(ee.Number(i).format('%d')); });
+  var uaNames = ee.List.sequence(0, ua.size().subtract(1)).map(function(i) {
+    return ee.String('UA_').cat(ee.Number(i).format('%d')); });
+  var n = ee.Array(cm.array()).reduce(ee.Reducer.sum(), [0, 1]).get([0, 0]);
+  return ee.Feature(null, {
+    model: model, classes: nClasses, method: method, fold: fold,
+    validation_area: '', note: '',
+    n_points: n,
+    overall_accuracy: cm.accuracy(),
+    kappa: cm.kappa(),
+    confusion_matrix: ee.String.encodeJSON(cm.array().toList())
+  }).set(ee.Dictionary.fromLists(paNames, pa))
+    .set(ee.Dictionary.fromLists(uaNames, ua));
+}
+
+// Add a 70/30 (single split) result
+function add7030(cm, model, nClasses, note) {
+  ACCURACY_ROWS.push(ee.FeatureCollection([
+    cmFeature(model, nClasses, '70/30 split', '', cm).set('note', note || '')]));
+}
+
+// Run k-fold CV on a sampled FeatureCollection; returns a list of
+// dictionaries {fold, accuracy, kappa, matrix} (same format as your k-fold code)
+function runKfold(sample, classProperty, bands, nClasses, k) {
+  var order = ee.List.sequence(0, nClasses - 1);
+  var withFolds = sample.randomColumn('kfold_random', 42).map(function(f) {
+    return f.set('fold', ee.Number(f.get('kfold_random')).multiply(k).floor());
+  });
+  return ee.List.sequence(0, k - 1).map(function(foldIndex) {
+    foldIndex = ee.Number(foldIndex);
+    var testingFold = withFolds.filter(ee.Filter.eq('fold', foldIndex));
+    var trainingFolds = withFolds.filter(ee.Filter.neq('fold', foldIndex));
+    var classifier = ee.Classifier.smileRandomForest(250).train({
+      features: trainingFolds, classProperty: classProperty, inputProperties: bands});
+    var cm = testingFold.classify(classifier).errorMatrix(classProperty, 'classification', order);
+    return ee.Dictionary({fold: foldIndex, accuracy: cm.accuracy(), kappa: cm.kappa(), matrix: cm,
+      producersAccuracy: cm.producersAccuracy().toList(),
+      usersAccuracy: cm.consumersAccuracy().toList().get(0)});
+  });
+}
+
+// Add k-fold results: one row per fold plus a mean row
+function addKfoldRows(kfoldResults, model, nClasses, note, method) {
+  method = method || '5-fold CV';
+  var fc = ee.FeatureCollection(ee.List(kfoldResults).map(function(d) {
+    d = ee.Dictionary(d);
+    return cmFeature(model, nClasses, method, ee.Number(d.get('fold')).format('%d'), d.get('matrix'))
+             .set('note', note || '');
+  }));
+  var mean = ee.Feature(null, {model: model, classes: nClasses, method: method, fold: 'mean',
+    validation_area: '', note: note || '',
+    n_points: fc.aggregate_sum('n_points'),
+    overall_accuracy: fc.aggregate_mean('overall_accuracy'), kappa: fc.aggregate_mean('kappa')});
+  for (var i = 0; i < nClasses; i++) {
+    mean = mean.set('PA_' + i, fc.aggregate_mean('PA_' + i)).set('UA_' + i, fc.aggregate_mean('UA_' + i));
+  }
+  ACCURACY_ROWS.push(fc.merge(ee.FeatureCollection([mean])));
+}
+// ===========================================================================
+// Load the most recent NLCD dataset
+// Display the NLCD dat
+//base layers such as NLCD, and ERU and creating NLCD mask
+var NLCDmask = NLCD.select("landcover").map(function(image){
+  return image.remap(
+    [41, 42, 43, 51, 52, 71, 72, 73, 74], // Classes for forest, shrubland, and dryland vegetation
+    [41, 42, 43, 51, 52, 71, 72, 73, 74]          // Assign 1 for forest, 2 for shrubland, 3 for dryland vegetation
+  );
+});
+
+Map.addLayer(NLCDmask, {
+  min: 41, 
+  max: 74, 
+  palette: ['0000FF', '66CCFF', '1E90FF', '006400','00FF00', 'BDB76B',  '8B4513', 'FFFF00', 
+  'FFD700', '00FF00']  // Colors for the 3 categories
+}, 'Forest, Shrubland, Dryland Vegetation',false);
+
+// Define the legend labels and corresponding colors
+var legendLabels = [
+  'Deciduous', 'Evergreen', 'Mixed','dwarf shrub','shrub','grass','sedge','lichen','moss'
+]; 
+
+//Map.centerObject(NLCD.select("landcover"), 6);  // Center map on the NLCD dataset at zoom level 6
+Map.addLayer(NLCD.select("landcover"), {min: 0, max: 95, palette: [
+  '0000FF', '66CCFF', '1E90FF', '104E8B', '00008B', 'BDB76B', '006400', '8B4513', 'FFFF00', 
+  'FFD700', '00FF00', '32CD32', '228B22', '2E8B57', '98FB98', 'C8E6C9', '00FFFF', 
+  '87CEEB', 'D3D3D3', '708090', 'A9A9A9', 'C0C0C0'
+]}, 'NLCD',false);
+
+// Define the legend labels and corresponding colors
+var legendLabels = [
+  'Deciduous', 'Evergreen', 'Mixed','dwarf shrub','shrub','grass','sedge','lichen','moss'
+];
+
+var legendColors = ['0000FF', '66CCFF', '1E90FF', '006400','00FF00', 'BDB76B',  '8B4513', 'FFFF00', 
+  'FFD700', '00FF00'];
+/*
+// Function to create a legend
+var createLegend = function(labels, colors) {
+  var legend = ui.Panel({style: {position: 'bottom-left'}});
+  var title = ui.Label('Land Cover Classes');
+  legend.add(title);
+
+  var colorBar = ui.Panel([], ui.Panel.Layout.Flow('horizontal'));
+  for (var i = 0; i < labels.length; i++) {
+    var colorBox = ui.Label({
+      style: {
+        backgroundColor: '#' + colors[i],
+        padding: '8px',
+        margin: '2px'
+      }
+    });
+    var label = ui.Label(labels[i], {margin: '2px'});
+    colorBar.add(colorBox);
+    colorBar.add(label);
+  }
+
+  legend.add(colorBar);
+  return legend;
+};
+
+// Add the legend to the map
+var legend = createLegend(legendLabels, legendColors);
+Map.add(legend);
+
+*/
+
+
+
+
+// ---- YOUR POINT ----
+var pt = ee.Geometry.Point([-109.977597,31.735595]);   // example (Tucson). Replace with your point.
+
+// ---- LOAD NAIP COLLECTION ----
+var naip = ee.ImageCollection("USDA/NAIP/DOQQ");
+
+// ---- FILTER BY POINT ----
+var naip_at_point = naip.filterBounds(pt);
+
+// ---- GET DISTINCT YEARS ----
+var years = naip_at_point
+  .aggregate_array('system:time_start')
+  .map(function(t) {
+    return ee.Date(t).get('year');
+  })
+  .distinct()
+  .sort();
+
+// ---- PRINT YEARS AND COUNT ----
+print('NAIP years available at this point:', years);
+print('Number of NAIP years:', years.length());
+
+// ---- OPTIONAL: Visual check on map ----
+Map.centerObject(pt, 14);
+Map.addLayer(pt, {color: 'red'}, 'Point', false);
+
+
+
+// ---- GET DISTINCT YEARS ----
+var years = naip_at_point
+  .aggregate_array('system:time_start')
+  .map(function(t) {
+    return ee.Date(t).get('year');
+  })
+  .distinct()
+  .sort();
+
+// ---- GET DISTINCT YEAR-MONTHS (e.g., "2019-06") ----
+var yearMonths = naip_at_point
+  .aggregate_array('system:time_start')
+  .map(function(t) {
+    return ee.Date(t).format('YYYY-MM');
+  })
+  .distinct()
+  .sort();
+
+// ---- MONTHS GROUPED BY YEAR (e.g., {"2019": ["Jun"], "2021": ["May","Jun"]}) ----
+var monthsByYear = ee.Dictionary.fromLists(
+  years.map(function(y) { return ee.Number(y).format('%d'); }),
+  years.map(function(y) {
+    return naip_at_point
+      .filter(ee.Filter.calendarRange(y, y, 'year'))
+      .aggregate_array('system:time_start')
+      .map(function(t) { return ee.Date(t).format('MM-MMM'); })  // "06-Jun" sorts correctly
+      .distinct()
+      .sort();
+  })
+);
+
+// ---- FULL ACQUISITION DATES ----
+var fullDates = naip_at_point
+  .aggregate_array('system:time_start')
+  .map(function(t) {
+    return ee.Date(t).format('YYYY-MM-dd');
+  })
+  .distinct()
+  .sort();
+
+// ---- PRINT ----
+print('NAIP years available at this point:', years);
+print('Number of NAIP years:', years.length());
+print('NAIP year-months:', yearMonths);
+print('NAIP months by year:', monthsByYear);
+print('NAIP acquisition dates:', fullDates);
+
+
+
+
+
+
+
+// -----------------------
+// USER GEOMETRY
+// Replace this with your boundary
+// -----------------------
+var boundary = WGEW;
+
+Map.centerObject(boundary, 10);
+Map.addLayer(boundary, {color: 'red'}, 'WGEW Boundary', false);
+
+
+// -----------------------
+// LOAD NAIP
+// -----------------------
+var naip = ee.ImageCollection("USDA/NAIP/DOQQ")
+  .filterBounds(boundary);
+
+
+// -----------------------
+// ADD YEAR AS AN IMAGE BAND
+// (system:time_start → year)
+// -----------------------
+var naip_with_year = naip.map(function(img){
+  var year = ee.Date(img.get('system:time_start')).get('year');
+  return img.addBands(ee.Image.constant(year).rename('YEAR').toInt());
+});
+
+
+// -----------------------
+// REDUCE TO GET MOST RECENT YEAR PER PIXEL
+// -----------------------
+var recent_year = naip_with_year.select('YEAR').reduce(ee.Reducer.max());
+
+
+// -----------------------
+// VISUALIZE
+// -----------------------
+var palette = [
+  'blue', 'green', 'yellow', 'orange', 'red'
+];
+
+Map.addLayer(
+  recent_year,
+  {min: 2003, max: 2025, palette: palette},
+  'Most Recent NAIP Year'
+, false);
+
+
+// -----------------------
+// PRINT UNIQUE YEARS FOUND
+// -----------------------
+var years = ee.List(
+  naip.aggregate_array('system:time_start')
+      .map(function(t){ return ee.Date(t).get('year'); })
+      .distinct()
+      .sort()
+);
+
+print('Available NAIP years in this boundary:', years);
+
+
+
+// Calculate the area in square meters
+var WGEW_m2 = WGEW.area({maxError: 1});
+
+// Print area in square kilometers
+print('WGEW Area in square kilometers:', WGEW_m2.divide(1e6));
+
+
+var pixelArea = ee.Image.pixelArea();
+
+var area_m2 = pixelArea
+  .updateMask(CHM_UAV_focal_1m.mask())
+  .reduceRegion({
+    reducer: ee.Reducer.sum(),
+    geometry: CHM_UAV_focal_1m.geometry(),
+    scale: CHM_UAV_focal_1m.projection().nominalScale(),
+    maxPixels: 1e13
+  });
+
+print('Raster area (m2):', area_m2);
+
+
+Map.addLayer(ERU_FS.select("b1"), {min: 0, max: 50, palette: [
+  'FF0000', 'FF7F00', 'FFFF00', '7FFF00', '00FF00', '00FF7F', '00FFFF', '007FFF', '0000FF', '7F00FF',
+  'FF00FF', 'FF007F', 'FF4500', 'FFD700', '8B4513', 'A52A2A', 'D2691E', 'FF6347', 'FFDAB9', 'F0E68C',
+  '98FB98', '3CB371', '32CD32', 'ADFF2F', '228B22', '00BFFF', '1E90FF', '4682B4', 'B0C4DE', '6495ED',
+  '8A2BE2', 'DA70D6', 'D8BFD8', 'FF1493', 'DB7093', 'C71585', 'FF6347', 'F4A460', 'D2B48C', 'FF8C00',
+  'FFD700', 'C0C0C0', 'A9A9A9', '808080', '708090', 'C8E6C9', 'D3D3D3', 'A2B5CD', 'F5DEB3', 'E0FFFF'
+]}, 'ERU', false);
+
+
+var filteredMLRA = MLRA.filter(ee.Filter.inList('MLRARSYM', ['28A', '41','85B']));
+
+// Add the filtered layer to the map
+Map.addLayer(filteredMLRA, {min: 0, max: 50, palette: [
+]}, 'MLRA 28A and 41', false);
+
+
+
+var filteredMLRA41 = filteredMLRA.filter(ee.Filter.inList('MLRARSYM', [ '41']));
+
+
+
+
+// Define the mask for CHM values between 0.5 and 3 meters
+var mask_SkySkopes_CHM_nofocal_1m = CHM_SkySkopes_nofocal_1m.updateMask(CHM_SkySkopes_nofocal_1m.gte(0.9).and(CHM_SkySkopes_nofocal_1m.lte(3)));
+// Add the masked layer to the map
+Map.addLayer(mask_SkySkopes_CHM_nofocal_1m, {min: 0.5, max: 3, palette: ['blue', 'green', 'red']}, 'mask_SkySkopes_CHM_nofocal_1m', false);
+
+var mask_3DEP_CHM_nofocal_1m = WGEW_nofocal_mosaic_1m.updateMask(WGEW_focal_mosaic_1m.gte(0.9).and(WGEW_focal_mosaic_1m.lte(3)));
+Map.addLayer(mask_3DEP_CHM_nofocal_1m, {min: 0.3, max: 3, palette: ['blue', 'green', 'red']}, 'mask_3DEP_CHM_nofocal_1m', false);
+
+// Define the mask for CHM values between 0.5 and 3 meters
+var mask_UAV_CHM_nofocal_1m = CHM_UAV_nofocal_1m.updateMask(CHM_UAV_nofocal_1m.gte(0.9).and(CHM_UAV_nofocal_1m.lte(3)));
+// Add the masked layer to the map
+Map.addLayer(mask_UAV_CHM_nofocal_1m, {min: 0.5, max: 3, palette: ['blue', 'green', 'red']}, 'CHM_UAV_nofocal_1m', false);
+
+
+
+
+
+// Define the mask for CHM values between 0.5 and 3 meters
+var mask_SkySkopes_CHM_1_focal = CHM_SkySkopes_focal_1m.updateMask(CHM_SkySkopes_focal_1m.gte(0.9).and(CHM_SkySkopes_focal_1m.lte(3)));
+// Add the masked layer to the map
+Map.addLayer(mask_SkySkopes_CHM_1_focal, {min: 0.5, max: 3, palette: ['blue', 'green', 'red']}, 'mask_SkySkopes_CHM_1_focal', false);
+
+var mask_3DEP_CHM_1_focal = WGEW_focal_mosaic_1m.updateMask(WGEW_focal_mosaic_1m.gte(0.9).and(WGEW_focal_mosaic_1m.lte(3)));
+Map.addLayer(mask_3DEP_CHM_1_focal, {min: 0.3, max: 3, palette: ['blue', 'green', 'red']}, 'mask_3DEP_CHM_1_focal', false);
+
+// Define the mask for CHM values between 0.5 and 3 meters
+var mask_UAV_CHM_1_focal = CHM_UAV_focal_1m.updateMask(CHM_UAV_focal_1m.gte(0.9).and(CHM_UAV_focal_1m.lte(3)));
+// Add the masked layer to the map
+Map.addLayer(mask_UAV_CHM_1_focal, {min: 0.5, max: 3, palette: ['blue', 'green', 'red']}, 'mask_UAV_CHM_1_focal', false);
+
+
+
+
+
+// Define the mask for CHM values between 0.5 and 3 meters
+var mask_SkySkopes_CHM_05_nofocal = CHM_SkySkopes_nofocal_05m.updateMask(CHM_SkySkopes_nofocal_05m.gte(0.9).and(CHM_SkySkopes_nofocal_05m.lte(3)));
+// Add the masked layer to the map
+Map.addLayer(mask_SkySkopes_CHM_05_nofocal, {min: 0.5, max: 3, palette: ['blue', 'green', 'red']}, 'mask_SkySkopes_CHM_05_nofocal', false);
+
+var mask_3DEP_CHM_05_nofocal = WGEW_nofocal_mosaic_05m.updateMask(WGEW_nofocal_mosaic_05m.gte(0.9).and(WGEW_nofocal_mosaic_05m.lte(3)));
+Map.addLayer(mask_3DEP_CHM_05_nofocal, {min: 0.3, max: 3, palette: ['blue', 'green', 'red']}, 'mask_3DEP_CHM_05_nofocal', false);
+
+// Define the mask for CHM values between 0.5 and 3 meters
+var mask_UAV_CHM_05_nofocal = CHM_UAV_nofocal_05m.updateMask(CHM_UAV_nofocal_05m.gte(0.9).and(CHM_UAV_nofocal_05m.lte(3)));
+// Add the masked layer to the map
+Map.addLayer(mask_UAV_CHM_05_nofocal, {min: 0.5, max: 3, palette: ['blue', 'green', 'red']}, 'mask_UAV_CHM_05_nofocal', false);
+
+
+
+
+
+
+
+
+
+// ------------------------------------------------------------------
+// 1) Load your imagery (update paths if needed)
+// ------------------------------------------------------------------
+
+// If these are single images:
+var bottomA  = MLRA41_FEMA_bottomA_half_proj;
+var bottomB  = MLRA41_FEMA_bottomB_half_proj;
+var top      = MLRA41_FEMA_top_half_proj;
+
+var southCentral = MLRA41_SouthCentral_mosaic_focal_1m;
+var WGEW_nofocal    = MLRA41_WGEW_nofocal_mosaic_1m;
+var brawleyrillito = MLRA41_brawleyrillito_mosaic_focal_1m;
+var chochise       = MLRA41_chochise_nofocal_mosaic_1m;
+
+// ------------------------------------------------------------------
+// 2) Create an ImageCollection (optional but cleaner)
+// ------------------------------------------------------------------
+
+var tiles = ee.ImageCollection([
+  bottomA, bottomB, top,
+  southCentral, WGEW_nofocal,
+  brawleyrillito, chochise
+]);
+
+// ------------------------------------------------------------------
+// 3) Mosaic all inputs into one
+// ------------------------------------------------------------------
+
+var mlra41Mosaic = tiles.mosaic();
+
+// ------------------------------------------------------------------
+// 4) (Optional) Clip to a region
+//    If you have a boundary:
+mlra41Mosaic = mlra41Mosaic.clip(WGEW);
+
+// ------------------------------------------------------------------
+// 5) Visualize
+// ------------------------------------------------------------------
+
+Map.centerObject(WGEW, 12);        // adjust zoom as needed
+Map.addLayer(mlra41Mosaic, {}, "MLRA41 Mosaic");
+
+
+var mask_mlra41Mosaic = mlra41Mosaic.updateMask(mlra41Mosaic.gte(CHM_MIN_3DEP).and(mlra41Mosaic.lte(CHM_MAX)));
+
+
+
+
+
+
+
+
+
+
+var scott_chm = ee.ImageCollection("projects/naip-chm/assets/conus-structure-model")
+  .map(function(img) {
+    var rescaled = img.divide(100).rename('chm_meters');  // Rescale
+    return rescaled.clip(WGEW);                           // Clip to boundary
+  });
+
+// Mosaic the collection into a single image for display and masking
+var scott_chm_mosaic = scott_chm.mosaic();
+
+// Viridis palette
+var viridis = [
+  '#440154', '#482777', '#3f4a8a', '#31688e',
+  '#26828e', '#1f9e89', '#35b779', '#6ece58', '#fde725'
+];
+
+// Add the CHM layer
+Map.addLayer(scott_chm_mosaic, {min:0, max:15, palette:viridis}, 'chm_meters');
+
+// Mask CHM values between 0.9 and 3 meters
+var scott_chm_masked = scott_chm_mosaic.updateMask(
+  scott_chm_mosaic.gte(0.7).and(scott_chm_mosaic.lte(3))
+);
+
+// Add masked layer
+Map.addLayer(scott_chm_masked, {min:0.7, max:3, palette:['blue', 'green', 'red']}, 'mask_allred_CHM_09_3', false);
+
+
+
+
+
+
+
+//STEP1 - 
+//LOAD NAIP IMAGERY
+var NAIP_17 = ee.ImageCollection('USDA/NAIP/DOQQ')   //loads NAIP data
+                  .filter(ee.Filter.date('2016-01-01', '2019-12-31')) //CHANGE filter date
+                  //.filterBounds(WGEW) //filter bounds
+                  .map(function(image){return image/*.clip(WGEW)*/}) ; //clip MLRA
+                  
+var NAIP_19 = ee.ImageCollection('USDA/NAIP/DOQQ')   //loads NAIP data
+                  .filter(ee.Filter.date('2018-01-01', '2021-12-31')) //CHANGE filter date
+                  //.filterBounds(WGEW) //filter bounds
+                  .map(function(image){return image/*.clip(WGEW)*/}) ; //clip MLRA
+                  
+var NAIP_21 = ee.ImageCollection('USDA/NAIP/DOQQ')   //loads NAIP data
+                  .filter(ee.Filter.date('2022-01-01', '2025-11-01')) //CHANGE filter date
+                  //.filterBounds(WGEW) //filter bounds1
+                  .map(function(image){return image/*.clip(WGEW)*/}) ; //clip MLRA
+Map.setCenter(-109.97425507864145,31.73672870369444,15)
+var NAIP_17_mosaic = NAIP_17.mosaic(); //mosaic naip data
+var NAIP_19_mosaic = NAIP_19.mosaic(); //mosaic naip data
+var NAIP_21_mosaic = NAIP_21.mosaic(); //mosaic naip data
+
+print('NAIP_17_mosaic: ', NAIP_17_mosaic); //print mosaic data
+
+//true color and false color composites
+var trueColor = NAIP_17.select(['R', 'G', 'B']); //select bands for visualization
+var falseColor = NAIP_17.select(['N', 'R', 'G']); //select bands for visualization
+var falseColor_19 = NAIP_19.select(['N', 'R', 'G']); //select bands for visualization
+var falseColor_21 = NAIP_21.select(['N', 'R', 'G']); //select bands for visualization
+
+var trueColorVis = { //plot visualization
+  min: 0.0,
+  max: 255.0,
+};
+var falseColorVis = {
+  bands: ['N', 'R', 'G'],
+  min: 0.0,
+  max: 255.0,
+};
+var ndviParams = {min: -1, max: 1, 
+palette: ['8B0000','FF0000', 'FF4500', 'FFFF00', '00FF00','008000', '006400']};//NDVI viz
+
+//Map.setCenter(-104.51984025512449,37.976575168335536, 15);//CHANGE to coordinates of every new MLRA
+Map.addLayer(trueColor, trueColorVis, 'NAIP True Color', false); //plot true color NAIP
+Map.addLayer(falseColor, falseColorVis, 'NAIP False Color', false); //plot true color NAIP
+Map.addLayer(falseColor_19, falseColorVis, 'NAIP False Color', false); //plot true color NAIP
+Map.addLayer(falseColor_21, falseColorVis, 'NAIP False Color', false); //plot true color NAIP
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+//NDVI for vizualization
+var addNDVI = function(image) {//each image in function will
+  var ndvi = image.normalizedDifference(['N', 'R']).rename('NDVI'); //this should run each image in collection through a indices equation and renaming them to the NDVI layer
+  return image.addBands(ndvi); //NDVI function for NAIP 
+};
+
+///new function for additional indices
+var addNDWI = function(image) {//each image in function will
+  var ndwi = image.normalizedDifference(['G', 'N']).rename('NDWI'); //this should run each image in collection through a indices equation and renaming them to the NDVI layer
+  return image.addBands(ndwi); //NDVI function for NAIP 
+};
+
+// Define a function to calculate EVI using expression
+var addEVI = function(image) {
+  // Constants for EVI calculation
+  var G = 2.5;
+  var C1 = 6;
+  var C2 = 7.5;
+  var L = 1;
+
+  // Calculate EVI using expression
+  var EVI = image.expression(
+    '(G * ((NIR - RED) / (NIR + C1 * RED - C2 * BLUE + L)))', {
+      'NIR': image.select('N'), // Assuming 'N' is the name of the Near-Infrared band
+      'RED': image.select('R'), // Assuming 'R' is the name of the Red band
+      'BLUE': image.select('B'), // Assuming 'B' is the name of the Blue band
+      'G': G,
+      'C1': C1,
+      'C2': C2,
+      'L': L
+  }).rename('EVI');
+
+  // Return the image with EVI added as a new band
+  return image.addBands(EVI);
+};
+
+// Define a function to calculate SAVI using expression
+var addSAVI = function(image) {
+  // Constants for SAVI calculation
+  var L = 0.5; // L is the soil adjustment factor, you can adjust it as needed
+
+  // Calculate SAVI using expression
+  var SAVI = image.expression(
+    '((NIR - RED) / (NIR + RED + L)) * (1 + L)', {
+      'NIR': image.select('N'), // Assuming 'N' is the name of the Near-Infrared band
+      'RED': image.select('R'), // Assuming 'R' is the name of the Red band
+      'L': L
+  }).rename('SAVI');
+
+  // Return the image with SAVI added as a new band
+  return image.addBands(SAVI);
+};
+
+// Define a function to calculate RVI using expression
+var addRVI = function(image) {
+  // Calculate RVI using expression
+  var RVI = image.expression(
+    '(RED / NIR)', {
+      'RED': image.select('R'), // Assuming 'R' is the name of the Red band
+      'NIR': image.select('N')  // Assuming 'N' is the name of the Near-Infrared band
+  }).rename('RVI');
+
+  // Return the image with RVI added as a new band
+  return image.addBands(RVI);
+};
+
+// Define a function to calculate DVI
+var addDVI = function(image) {
+  // Calculate DVI
+  var DVI = image.expression('(NIR - RED)', {
+    'NIR': image.select('N'), // Assuming 'N' is the name of the Near-Infrared band
+    'RED': image.select('R')  // Assuming 'R' is the name of the Red band
+  }).rename('DVI');
+
+  // Return the image with DVI added as a new band
+  return image.addBands(DVI);
+};
+
+// Define a function to calculate CIgreen
+var addCIgreen = function(image) {
+  // Calculate CIgreen
+  var CIgreen = image.expression('(NIR/GREEN) - 1', {
+    'NIR': image.select('N'),     // Assuming 'N' is the name of the Near-Infrared band
+    'GREEN': image.select('G')    // Assuming 'G' is the name of the Green band
+  }).rename('CIgreen');
+
+  // Return the image with CIgreen added as a new band
+  return image.addBands(CIgreen);
+};
+
+// Define a function to calculate GRVI
+var addGRVI = function(image) {
+  // Calculate GRVI
+  var GRVI = image.expression('((GREEN - RED) / (GREEN + RED))', {
+    'GREEN': image.select('G'), // Assuming 'G' is the name of the Green band
+    'RED': image.select('R')    // Assuming 'R' is the name of the Red band
+  }).rename('GRVI');
+
+  // Return the image with GRVI added as a new band
+  return image.addBands(GRVI);
+};
+
+// Define a function to calculate EXG
+var addEXG = function(image) {
+  // Calculate EXG
+  var EXG = image.expression('(2 * GREEN - (RED + BLUE))', {
+    'GREEN': image.select('G'), // Assuming 'G' is the name of the Green band
+    'RED': image.select('R'),   // Assuming 'R' is the name of the Red band
+    'BLUE': image.select('B')   // Assuming 'B' is the name of the Blue band
+  }).rename('EXG');
+
+  // Return the image with EXG added as a new band
+  return image.addBands(EXG);
+};
+
+// Define a function to calculate GLI
+var addGLI = function(image) {
+  // Calculate GLI
+  var GLI = image.expression('((2 * GREEN) - RED - BLUE) / ((2 * GREEN) + RED + BLUE)', {
+    'GREEN': image.select('G'), // Assuming 'G' is the name of the Green band
+    'RED': image.select('R'),   // Assuming 'R' is the name of the Red band
+    'BLUE': image.select('B')   // Assuming 'B' is the name of the Blue band
+  }).rename('GLI');
+
+  // Return the image with GLI added as a new band
+  return image.addBands(GLI);
+};
+
+
+
+
+
+
+// Load the DEM collection and reduce it to a single image (e.g., taking the median)
+var DEM = ee.ImageCollection('USGS/3DEP/1m').mosaic().select('elevation').clip(WGEW); 
+print('DEM:', DEM);
+
+// Ensure DEM band values are numeric (convert to float)
+var DEM_float = DEM.toFloat();
+
+// Apply a mask to keep only values <= 1000m
+var DEM_masked = DEM_float.updateMask(DEM_float.lte(1700)).clip(WGEW);
+print('DEM_masked:', DEM_masked);
+
+// Add the original and masked DEM to the map
+Map.addLayer(DEM_float, {
+  min: 0.5,
+  max: 3000,
+  palette: ['blue', 'green', 'yellow', 'red']
+}, 'DEM (0.5m to 3000m)');
+
+Map.addLayer(DEM_masked, {
+  min: 0.5,
+  max: 1000,
+  palette: ['blue', 'green', 'yellow', 'red']
+}, 'Masked DEM (0.5m to 1000m)');
+
+
+
+
+
+
+
+
+// Add all additional indices to NAIP_19 collection
+var NAIP_17_indices = NAIP_17.map(addNDVI).map(addNDWI).map(addSAVI).map(addRVI).map(addCIgreen).map(addGRVI).map(addEXG).map(addGLI);
+var NAIP_19_indices = NAIP_19.map(addNDVI).map(addNDWI).map(addSAVI).map(addRVI).map(addCIgreen).map(addGRVI).map(addEXG).map(addGLI);
+var NAIP_21_indices = NAIP_21.map(addNDVI).map(addNDWI).map(addSAVI).map(addRVI).map(addCIgreen).map(addGRVI).map(addEXG).map(addGLI);
+
+var NAIP_17_indices_mosaic = NAIP_17_indices.mosaic();//mosaic all images in collection, last collection date on top
+var NAIP_19_indices_mosaic = NAIP_19_indices.mosaic();//mosaic all images in collection, last collection date on top
+var NAIP_21_indices_mosaic = NAIP_21_indices.mosaic();//mosaic all images in collection, last collection date on top
+
+Map.addLayer(NAIP_17_indices_mosaic.select(['NDVI']), ndviParams, 'NAIP NDVI 2017',false); //visualizing the NDVI mosaic layer
+Map.addLayer(NAIP_17_indices_mosaic.select(['NDWI']), ndviParams, 'NAIP NDWI 2017',false); //visualizing the NDVI mosaic layer
+
+Map.addLayer(NAIP_19_indices_mosaic.select(['NDVI']), ndviParams, 'NAIP NDVI 2019',false); //visualizing the NDVI mosaic layer
+Map.addLayer(NAIP_19_indices_mosaic.select(['NDWI']), ndviParams, 'NAIP NDWI 2019',false); //visualizing the NDVI mosaic layer
+
+Map.addLayer(NAIP_21_indices_mosaic.select(['NDVI']), ndviParams, 'NAIP NDVI 2021',false); //visualizing the NDVI mosaic layer
+Map.addLayer(NAIP_21_indices_mosaic.select(['NDWI']), ndviParams, 'NAIP NDWI 2021',false); //visualizing the NDVI mosaic layer
+
+print(NAIP_17_indices, 'NAIPwithindices') //if you want to vizualize training data table, if more than 5000 training it wont be shown
+print(NAIP_17_indices, 'NAIP_mosaic_indices') //if you want to vizualize training data table, if more than 5000 training it wont be shown
+
+var NAIP_image = NAIP_17_indices_mosaic.addBands(NAIP_19_indices_mosaic).addBands(NAIP_21_indices_mosaic).toFloat();
+
+print(NAIP_image, 'NAIP_image') //if you want to vizualize training data table, if more than 5000 training it wont be shown
+
+
+
+
+
+/*
+// ===============================
+// USER INPUT
+// ===============================
+var boundary = WGEW;   // Replace with your geometry
+Map.centerObject(boundary, 14);
+
+// ===============================
+// 1) FIND MOST RECENT 3 NAIP YEARS
+// ===============================
+var naip = ee.ImageCollection("USDA/NAIP/DOQQ")
+              .filterBounds(boundary);
+
+var years = ee.List(
+  naip.aggregate_array('system:time_start')
+      .map(function(t){ return ee.Date(t).get('year'); })
+      .distinct()
+      .sort()
+      .reverse()
+);
+
+var recent3 = years.slice(0,3);
+print("Most recent NAIP years available:", recent3);
+
+// ===============================
+// 2) FUNCTION TO LOAD, MOSAIC, CLIP A YEAR
+// ===============================
+function loadYear(y){
+  var ic = naip.filter(ee.Filter.calendarRange(y, y, 'year'))
+               .map(function(im){ return im.clip(boundary); });
+  return ic.mosaic().set('year', y);
+}
+
+var mosaics = recent3.map(loadYear);
+var naip3 = ee.ImageCollection.fromImages(mosaics);
+print("3 mosaics:", naip3);
+
+// ===============================
+// 3) INDEX FUNCTIONS
+// ===============================
+var addNDVI = function(image) {
+  return image.addBands(
+    image.normalizedDifference(['N','R']).rename('NDVI')
+  );
+};
+
+var addNDWI = function(image) {
+  return image.addBands(
+    image.normalizedDifference(['G','N']).rename('NDWI')
+  );
+};
+
+var addSAVI = function(image) {
+  return image.addBands(
+    image.expression(
+      '((NIR - RED) / (NIR + RED + L)) * (1 + L)', {
+        'NIR': image.select('N'),
+        'RED': image.select('R'),
+        'L': 0.5
+      }
+    ).rename('SAVI')
+  );
+};
+
+var addRVI = function(image) {
+  return image.addBands(
+    image.expression('(RED / NIR)', {
+      'RED': image.select('R'),
+      'NIR': image.select('N')
+    }).rename('RVI')
+  );
+};
+
+var addCIgreen = function(image) {
+  return image.addBands(
+    image.expression('(NIR/GREEN) - 1', {
+      'NIR': image.select('N'),
+      'GREEN': image.select('G')
+    }).rename('CIgreen')
+  );
+};
+
+var addGRVI = function(image) {
+  return image.addBands(
+    image.expression('(GREEN - RED) / (GREEN + RED)', {
+      'GREEN': image.select('G'),
+      'RED': image.select('R')
+    }).rename('GRVI')
+  );
+};
+
+var addEXG = function(image) {
+  return image.addBands(
+    image.expression('2*GREEN - (RED + BLUE)', {
+      'GREEN': image.select('G'),
+      'RED': image.select('R'),
+      'BLUE': image.select('B')
+    }).rename('EXG')
+  );
+};
+
+var addGLI = function(image) {
+  return image.addBands(
+    image.expression(
+      '((2 * GREEN) - RED - BLUE) / ((2 * GREEN) + RED + BLUE)', {
+        'GREEN': image.select('G'),
+        'RED': image.select('R'),
+        'BLUE': image.select('B')
+      }
+    ).rename('GLI')
+  );
+};
+
+// ===============================
+// 4) FIXED: ADD ALL INDICES TO A *SINGLE IMAGE*
+// ===============================
+var addAllIndices = function(image){
+  image = addNDVI(image);
+  image = addNDWI(image);
+  image = addSAVI(image);
+  image = addRVI(image);
+  image = addCIgreen(image);
+  image = addGRVI(image);
+  image = addEXG(image);
+  image = addGLI(image);
+  return image;
+};
+
+
+// Apply to each mosaic
+var naip3_indexed = naip3.map(addAllIndices);
+print("Indexed mosaics:", naip3_indexed);
+
+// ===============================
+// 5) ADD LAYERS TO MAP
+// ===============================
+naip3_indexed.toList(3).evaluate(function(list){
+  list.forEach(function(im){
+    var image = ee.Image(im);
+    var yr = image.get('year').getInfo();
+    
+    Map.addLayer(image.select(['R','G','B']),
+      {min:0, max:255}, 'NAIP RGB '+yr);
+
+    Map.addLayer(image.select('NDVI'),
+      {min:-1, max:1,
+       palette:['8B0000','FF0000','FF4500','FFFF00','00FF00','008000','006400']
+      },
+      'NDVI '+yr, false);
+  });
+});
+
+// ===============================
+// 6) STACK ALL BANDS
+// ===============================
+var stacked = ee.Image(
+  naip3_indexed.iterate(function(im, prev){
+    return ee.Image(prev).addBands(ee.Image(im));
+  }, ee.Image())
+).toFloat();
+
+var NAIP_image = stacked;
+print("Final stacked NAIP image:", NAIP_image);
+*/
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+var NAIP_UAV_CHM_nofocal_1m = NAIP_image.addBands(CHM_UAV_nofocal_05m).clip(WGEW).toFloat();
+var NAIP_SkySkopes_CHM_nofocal_1m = NAIP_image.addBands(CHM_SkySkopes_nofocal_05m).clip(WGEW).toFloat();
+var NAIP_3DEP_CHM_nofocal_1m = NAIP_image.addBands(mlra41Mosaic).clip(WGEW).toFloat();
+
+
+
+
+print(NAIP_UAV_CHM_nofocal_1m,'mask_UAV_CHM_nofocal_1m')
+print(NAIP_SkySkopes_CHM_nofocal_1m,'mask_SkySkopes_CHM_nofocal_1m')
+print(NAIP_3DEP_CHM_nofocal_1m,'mask_3DEP_CHM_nofocal_1m')
+
+
+
+
+// Create a CHM mask for the desired height range
+var chmMask_UAV = CHM_UAV_nofocal_05m.gte(CHM_MIN_UAV).and(CHM_UAV_nofocal_05m.lte(CHM_MAX));
+var chmMask_SkySkopes = CHM_SkySkopes_nofocal_05m.gte(CHM_MIN_SKY).and(CHM_SkySkopes_nofocal_05m.lte(CHM_MAX));
+var chmMask_3DEP = WGEW_nofocal_mosaic_1m.gte(0.5).and(WGEW_nofocal_mosaic_1m.lte(CHM_MAX));  // original (only used in commented-out code)
+
+
+// ######################## 6-CLASS MODELS (UAV, SkySkopes, 3DEP) ########################
+
+
+// =====================================================================
+// UAV + NAIP - 6 classes
+// Same steps for UAV, SkySkopes and 3DEP. Variable names end in "6" so
+// they do NOT overwrite the 3-class maps (UAV_classified_masked,
+// SkySkopes_classified_masked, threeDEP_classified_masked) or merged_labeled used later for upscaling.
+// =====================================================================
+
+var UAV6_merged = training_UAV_41.merge(training_UAV_41_dustin);
+
+// Remove "Unimportant"
+var UAV6_noUnimportant = UAV6_merged.filter(ee.Filter.neq('MERGE_SRC', 'Unimportant'))
+                                    .filter(ee.Filter.neq('species', 'Unimportant'));
+
+// 6-class dictionary
+var UAV6_speciesToClass = {
+  "Bareground": 0,
+  "Grass": 0,
+  "Mesquite": 1,
+  "Creosote": 2,
+  "Acacia": 3,
+  "Rhus": 4,
+  "Riparian": 5
+};
+// Keep only points whose label is in the dictionary (drops e.g. Juniper,
+// which would otherwise make ee.Dictionary.get() fail)
+var UAV6_keys = ee.Dictionary(UAV6_speciesToClass).keys();
+var UAV6_known = UAV6_noUnimportant.filter(ee.Filter.or(
+  ee.Filter.inList('species', UAV6_keys),
+  ee.Filter.inList('MERGE_SRC', UAV6_keys)
+));
+
+// Apply class mapping
+var UAV6_labeled = UAV6_known.map(function(feature) {
+  var label = ee.Algorithms.If(
+    feature.propertyNames().contains('species'),
+    feature.get('species'),
+    feature.get('MERGE_SRC')
+  );
+  var classValue = ee.Dictionary(UAV6_speciesToClass).get(ee.String(label));
+  return feature.set('class', classValue);
+}).filter(ee.Filter.notNull(['class']));
+
+Map.addLayer(UAV6_labeled, {color: 'yellow'}, 'UAV 6 Labeled Data', false);
+print('UAV 6 Class distribution:', UAV6_labeled.aggregate_histogram('class'));
+
+// Standardize training features
+var UAV6_trainingPoints = UAV6_labeled.map(function(feature) {
+  return ee.Feature(feature.geometry()).set({
+    'class': feature.get('class'),
+    'system:index': feature.id()
+  });
+});
+print('UAV 6 Training points count:', UAV6_trainingPoints.size());
+print('UAV 6 Training point count per class:', UAV6_trainingPoints.aggregate_histogram('class'));
+print('UAV 6 raster bounds:', NAIP_UAV_CHM_nofocal_1m.geometry());
+print('UAV 6 Training points bounds:', UAV6_trainingPoints.geometry());
+
+// ---------------------- UAV_CHM --------------------------
+// 1. Get band names
+var UAV6_bands = NAIP_UAV_CHM_nofocal_1m.bandNames();
+
+// 2. Sample training data
+var UAV6_trainingSample = NAIP_UAV_CHM_nofocal_1m.sampleRegions({
+  collection: UAV6_trainingPoints,
+  properties: ['class'],
+  scale: 1,
+  geometries: true
+});
+
+// 3. Train classifier
+var UAV6_classifier = ee.Classifier.smileRandomForest(250).train({
+  features: UAV6_trainingSample,
+  classProperty: 'class',
+  inputProperties: UAV6_bands
+});
+
+// 4. Classify the UAV image
+var UAV6_classified = NAIP_UAV_CHM_nofocal_1m.classify(UAV6_classifier);
+
+// 5. Mask with NLCDmask
+var UAV6_classifiedMask = NLCDmask.map(function(image) {
+  return UAV6_classified.mask(image).clip(WGEW);
+});
+var UAV6_classifiedMask_median = UAV6_classifiedMask.median();
+
+// 6. Accuracy assessment (70/30)
+var UAV6_validation = UAV6_trainingSample.randomColumn('random', 42);
+var UAV6_trainSet = UAV6_validation.filter(ee.Filter.lt('random', 0.7));
+var UAV6_testSet = UAV6_validation.filter(ee.Filter.gte('random', 0.7));
+
+var UAV6_trainedClassifier = ee.Classifier.smileRandomForest(250).train({
+  features: UAV6_trainSet,
+  classProperty: 'class',
+  inputProperties: UAV6_bands
+});
+
+var UAV6_validated = UAV6_testSet.classify(UAV6_trainedClassifier);
+var UAV6_confusionMatrix = UAV6_validated.errorMatrix('class', 'classification', [0, 1, 2, 3, 4, 5]);
+print('Confusion Matrix (UAV - CHM) 6 classes:', UAV6_confusionMatrix);
+print('Overall Accuracy (UAV - CHM) 6 classes:', UAV6_confusionMatrix.accuracy());
+print('Kappa (UAV - CHM) 6 classes:', UAV6_confusionMatrix.kappa());
+print('User\'s Accuracy (UAV - CHM) 6 classes:', UAV6_confusionMatrix.consumersAccuracy());
+print('Producer\'s Accuracy (UAV - CHM) 6 classes:', UAV6_confusionMatrix.producersAccuracy());
+add7030(UAV6_confusionMatrix, 'UAV CHM + NAIP', 6);   // -> accuracy table
+
+// 7. Apply CHM mask
+var UAV6_classified_masked = UAV6_classifiedMask_median.updateMask(chmMask_UAV);
+Map.addLayer(UAV6_classified_masked,
+  {min: 0, max: 5, palette: ['white','blue','green','yellow','red','black']},
+  'UAV masked classification - 6 classes', false);
+
+// Majority filter (3x3)
+var UAV6_majorityFiltered = UAV6_classified_masked.focal_mode({
+  radius: 0.5,
+  units: 'pixels',
+  iterations: 1
+});
+Map.addLayer(UAV6_majorityFiltered,
+  {min: 0, max: 5, palette: ['white','blue','green','yellow','red','black']},
+  'UAV Majority Filtered Classification - 6 classes', false);
+
+// Export
+Export.image.toDrive({
+  image: UAV6_classified_masked.byte(),
+  description: 'UAV_Classification_6classes',
+  folder: 'EarthEngineExports',
+  fileNamePrefix: 'UAV_Classification_6classes',
+  region: figure3_boundary,
+  scale: 1,
+  crs: 'EPSG:32612',
+  maxPixels: 10000000000000,
+  fileFormat: 'GeoTIFF'
+});
+
+// Band importance
+print('Band Importance (NAIP-UAV) 6 classes:',
+      ee.Dictionary(UAV6_classifier.explain().get('importance')));
+
+// ---------------- 5-fold cross-validation ----------------
+var UAV6_k = 5;
+var UAV6_withFolds = UAV6_trainingSample.randomColumn('random', 42)
+  .map(function(feature) {
+    return feature.set('fold', ee.Number(feature.get('random')).multiply(UAV6_k).floor());
+  });
+
+// 5-fold CV using the shared runKfold() (same seed and class order for every model)
+var UAV6_kfoldResults = runKfold(UAV6_trainingSample, 'class', UAV6_bands, 6, 5);
+print('UAV 6 K-Fold Cross-Validation Results:', UAV6_kfoldResults);
+addKfoldRows(UAV6_kfoldResults, 'UAV CHM + NAIP', 6);   // -> accuracy table
+
+print('UAV 6 Average K-Fold Accuracy:', ee.List(UAV6_kfoldResults).map(function(d) {
+  return ee.Dictionary(d).get('accuracy'); }).reduce(ee.Reducer.mean()));
+print('UAV 6 Average K-Fold Kappa:', ee.List(UAV6_kfoldResults).map(function(d) {
+  return ee.Dictionary(d).get('kappa'); }).reduce(ee.Reducer.mean()));
+
+// Mean PA / UA per class across folds
+var UAV6_perFoldPA = ee.List(UAV6_kfoldResults).map(function(d) {
+  return ee.Array(ee.Dictionary(d).get('producersAccuracy')).transpose().toList().get(0);
+});
+var UAV6_perFoldUA = ee.List(UAV6_kfoldResults).map(function(d) {
+  return ee.Dictionary(d).get('usersAccuracy');
+});
+var UAV6_meanPA = ee.List.sequence(0, 5).map(function(c) {
+  return UAV6_perFoldPA.map(function(f) { return ee.List(f).get(c); }).reduce(ee.Reducer.mean());
+});
+var UAV6_meanUA = ee.List.sequence(0, 5).map(function(c) {
+  return UAV6_perFoldUA.map(function(f) { return ee.List(f).get(c); }).reduce(ee.Reducer.mean());
+});
+print('Mean Producer’s Accuracy per class: UAV 6', UAV6_meanPA);
+print('Mean User’s Accuracy per class: UAV 6', UAV6_meanUA);
+
+
+// =====================================================================
+// SkySkopes + NAIP - 6 classes
+// Same steps for UAV, SkySkopes and 3DEP. Variable names end in "6" so
+// they do NOT overwrite the 3-class maps (UAV_classified_masked,
+// SkySkopes_classified_masked, threeDEP_classified_masked) or merged_labeled used later for upscaling.
+// =====================================================================
+
+var SKY6_merged = training_SkySkopes_41.merge(training_SkySkopes_41_dustin);
+
+// Remove "Unimportant"
+var SKY6_noUnimportant = SKY6_merged.filter(ee.Filter.neq('MERGE_SRC', 'Unimportant'))
+                                    .filter(ee.Filter.neq('species', 'Unimportant'));
+
+// 6-class dictionary
+var SKY6_speciesToClass = {
+  "Bareground": 0,
+  "Grass": 0,
+  "Mesquite": 1,
+  "Creosote": 2,
+  "Acacia": 3,
+  "Rhus": 4,
+  "Riparian": 5
+};
+// Keep only points whose label is in the dictionary (drops e.g. Juniper,
+// which would otherwise make ee.Dictionary.get() fail)
+var SKY6_keys = ee.Dictionary(SKY6_speciesToClass).keys();
+var SKY6_known = SKY6_noUnimportant.filter(ee.Filter.or(
+  ee.Filter.inList('species', SKY6_keys),
+  ee.Filter.inList('MERGE_SRC', SKY6_keys)
+));
+
+// Apply class mapping
+var SKY6_labeled = SKY6_known.map(function(feature) {
+  var label = ee.Algorithms.If(
+    feature.propertyNames().contains('species'),
+    feature.get('species'),
+    feature.get('MERGE_SRC')
+  );
+  var classValue = ee.Dictionary(SKY6_speciesToClass).get(ee.String(label));
+  return feature.set('class', classValue);
+}).filter(ee.Filter.notNull(['class']));
+
+Map.addLayer(SKY6_labeled, {color: 'yellow'}, 'SkySkopes 6 Labeled Data', false);
+print('SkySkopes 6 Class distribution:', SKY6_labeled.aggregate_histogram('class'));
+
+// Standardize training features
+var SKY6_trainingPoints = SKY6_labeled.map(function(feature) {
+  return ee.Feature(feature.geometry()).set({
+    'class': feature.get('class'),
+    'system:index': feature.id()
+  });
+});
+print('SkySkopes 6 Training points count:', SKY6_trainingPoints.size());
+print('SkySkopes 6 Training point count per class:', SKY6_trainingPoints.aggregate_histogram('class'));
+print('SkySkopes 6 raster bounds:', NAIP_SkySkopes_CHM_nofocal_1m.geometry());
+print('SkySkopes 6 Training points bounds:', SKY6_trainingPoints.geometry());
+
+// ---------------------- SkySkopes_CHM --------------------------
+// 1. Get band names
+var SKY6_bands = NAIP_SkySkopes_CHM_nofocal_1m.bandNames();
+
+// 2. Sample training data
+var SKY6_trainingSample = NAIP_SkySkopes_CHM_nofocal_1m.sampleRegions({
+  collection: SKY6_trainingPoints,
+  properties: ['class'],
+  scale: 1,
+  geometries: true
+});
+
+// 3. Train classifier
+var SKY6_classifier = ee.Classifier.smileRandomForest(250).train({
+  features: SKY6_trainingSample,
+  classProperty: 'class',
+  inputProperties: SKY6_bands
+});
+
+// 4. Classify the SkySkopes image
+var SKY6_classified = NAIP_SkySkopes_CHM_nofocal_1m.classify(SKY6_classifier);
+
+// 5. Mask with NLCDmask
+var SKY6_classifiedMask = NLCDmask.map(function(image) {
+  return SKY6_classified.mask(image).clip(WGEW);
+});
+var SKY6_classifiedMask_median = SKY6_classifiedMask.median();
+
+// 6. Accuracy assessment (70/30)
+var SKY6_validation = SKY6_trainingSample.randomColumn('random', 42);
+var SKY6_trainSet = SKY6_validation.filter(ee.Filter.lt('random', 0.7));
+var SKY6_testSet = SKY6_validation.filter(ee.Filter.gte('random', 0.7));
+
+var SKY6_trainedClassifier = ee.Classifier.smileRandomForest(250).train({
+  features: SKY6_trainSet,
+  classProperty: 'class',
+  inputProperties: SKY6_bands
+});
+
+var SKY6_validated = SKY6_testSet.classify(SKY6_trainedClassifier);
+var SKY6_confusionMatrix = SKY6_validated.errorMatrix('class', 'classification', [0, 1, 2, 3, 4, 5]);
+print('Confusion Matrix (SkySkopes - CHM) 6 classes:', SKY6_confusionMatrix);
+print('Overall Accuracy (SkySkopes - CHM) 6 classes:', SKY6_confusionMatrix.accuracy());
+print('Kappa (SkySkopes - CHM) 6 classes:', SKY6_confusionMatrix.kappa());
+print('User\'s Accuracy (SkySkopes - CHM) 6 classes:', SKY6_confusionMatrix.consumersAccuracy());
+print('Producer\'s Accuracy (SkySkopes - CHM) 6 classes:', SKY6_confusionMatrix.producersAccuracy());
+add7030(SKY6_confusionMatrix, 'SkySkopes CHM + NAIP', 6);   // -> accuracy table
+
+// 7. Apply CHM mask
+var SKY6_classified_masked = SKY6_classifiedMask_median.updateMask(chmMask_SkySkopes);
+Map.addLayer(SKY6_classified_masked,
+  {min: 0, max: 5, palette: ['white','blue','green','yellow','red','black']},
+  'SkySkopes masked classification - 6 classes', false);
+
+// Majority filter (3x3)
+var SKY6_majorityFiltered = SKY6_classified_masked.focal_mode({
+  radius: 0.5,
+  units: 'pixels',
+  iterations: 1
+});
+Map.addLayer(SKY6_majorityFiltered,
+  {min: 0, max: 5, palette: ['white','blue','green','yellow','red','black']},
+  'SkySkopes Majority Filtered Classification - 6 classes', false);
+
+// Export
+Export.image.toDrive({
+  image: SKY6_classified_masked.byte(),
+  description: 'SkySkopes_Classification_6classes',
+  folder: 'EarthEngineExports',
+  fileNamePrefix: 'SkySkopes_Classification_6classes',
+  region: figure3_boundary,
+  scale: 1,
+  crs: 'EPSG:32612',
+  maxPixels: 10000000000000,
+  fileFormat: 'GeoTIFF'
+});
+
+// Band importance
+print('Band Importance (NAIP-SkySkopes) 6 classes:',
+      ee.Dictionary(SKY6_classifier.explain().get('importance')));
+
+// ---------------- 5-fold cross-validation ----------------
+var SKY6_k = 5;
+var SKY6_withFolds = SKY6_trainingSample.randomColumn('random', 42)
+  .map(function(feature) {
+    return feature.set('fold', ee.Number(feature.get('random')).multiply(SKY6_k).floor());
+  });
+
+// 5-fold CV using the shared runKfold() (same seed and class order for every model)
+var SKY6_kfoldResults = runKfold(SKY6_trainingSample, 'class', SKY6_bands, 6, 5);
+print('SkySkopes 6 K-Fold Cross-Validation Results:', SKY6_kfoldResults);
+addKfoldRows(SKY6_kfoldResults, 'SkySkopes CHM + NAIP', 6);   // -> accuracy table
+
+print('SkySkopes 6 Average K-Fold Accuracy:', ee.List(SKY6_kfoldResults).map(function(d) {
+  return ee.Dictionary(d).get('accuracy'); }).reduce(ee.Reducer.mean()));
+print('SkySkopes 6 Average K-Fold Kappa:', ee.List(SKY6_kfoldResults).map(function(d) {
+  return ee.Dictionary(d).get('kappa'); }).reduce(ee.Reducer.mean()));
+
+// Mean PA / UA per class across folds
+var SKY6_perFoldPA = ee.List(SKY6_kfoldResults).map(function(d) {
+  return ee.Array(ee.Dictionary(d).get('producersAccuracy')).transpose().toList().get(0);
+});
+var SKY6_perFoldUA = ee.List(SKY6_kfoldResults).map(function(d) {
+  return ee.Dictionary(d).get('usersAccuracy');
+});
+var SKY6_meanPA = ee.List.sequence(0, 5).map(function(c) {
+  return SKY6_perFoldPA.map(function(f) { return ee.List(f).get(c); }).reduce(ee.Reducer.mean());
+});
+var SKY6_meanUA = ee.List.sequence(0, 5).map(function(c) {
+  return SKY6_perFoldUA.map(function(f) { return ee.List(f).get(c); }).reduce(ee.Reducer.mean());
+});
+print('Mean Producer’s Accuracy per class: SkySkopes 6', SKY6_meanPA);
+print('Mean User’s Accuracy per class: SkySkopes 6', SKY6_meanUA);
+
+
+// =====================================================================
+// 3DEP + NAIP - 6 classes
+// Same steps for UAV, SkySkopes and 3DEP. Variable names end in "6" so
+// they do NOT overwrite the 3-class maps (UAV_classified_masked,
+// SkySkopes_classified_masked, threeDEP_classified_masked) or merged_labeled used later for upscaling.
+// =====================================================================
+
+var DEP6_merged = training_3DEP
+  .merge(training_SkySkopes_41_dustin)
+  .merge(training_SkySkopes_41)
+  .merge(training_UAV_41_dustin)
+  .merge(training_UAV_41)   // same training points as your 3DEP 3-class model;
+
+// Remove "Unimportant"
+var DEP6_noUnimportant = DEP6_merged.filter(ee.Filter.neq('MERGE_SRC', 'Unimportant'))
+                                    .filter(ee.Filter.neq('species', 'Unimportant'));
+
+// 6-class dictionary
+var DEP6_speciesToClass = {
+  "Bareground": 0,
+  "Grass": 0,
+  "Mesquite": 1,
+  "Creosote": 2,
+  "Acacia": 3,
+  "Rhus": 4,
+  "Riparian": 5
+};
+// Keep only points whose label is in the dictionary (drops e.g. Juniper,
+// which would otherwise make ee.Dictionary.get() fail)
+var DEP6_keys = ee.Dictionary(DEP6_speciesToClass).keys();
+var DEP6_known = DEP6_noUnimportant.filter(ee.Filter.or(
+  ee.Filter.inList('species', DEP6_keys),
+  ee.Filter.inList('MERGE_SRC', DEP6_keys)
+));
+
+// Apply class mapping
+var DEP6_labeled = DEP6_known.map(function(feature) {
+  var label = ee.Algorithms.If(
+    feature.propertyNames().contains('species'),
+    feature.get('species'),
+    feature.get('MERGE_SRC')
+  );
+  var classValue = ee.Dictionary(DEP6_speciesToClass).get(ee.String(label));
+  return feature.set('class', classValue);
+}).filter(ee.Filter.notNull(['class']));
+
+Map.addLayer(DEP6_labeled, {color: 'yellow'}, '3DEP 6 Labeled Data', false);
+print('3DEP 6 Class distribution:', DEP6_labeled.aggregate_histogram('class'));
+
+// Standardize training features
+var DEP6_trainingPoints = DEP6_labeled.map(function(feature) {
+  return ee.Feature(feature.geometry()).set({
+    'class': feature.get('class'),
+    'system:index': feature.id()
+  });
+});
+print('3DEP 6 Training points count:', DEP6_trainingPoints.size());
+print('3DEP 6 Training point count per class:', DEP6_trainingPoints.aggregate_histogram('class'));
+print('3DEP 6 raster bounds:', NAIP_3DEP_CHM_nofocal_1m.geometry());
+print('3DEP 6 Training points bounds:', DEP6_trainingPoints.geometry());
+
+// ---------------------- 3DEP_CHM --------------------------
+// 1. Get band names
+var DEP6_bands = NAIP_3DEP_CHM_nofocal_1m.bandNames();
+
+// 2. Sample training data
+var DEP6_trainingSample = NAIP_3DEP_CHM_nofocal_1m.sampleRegions({
+  collection: DEP6_trainingPoints,
+  properties: ['class'],
+  scale: 1,
+  geometries: true
+});
+
+// 3. Train classifier
+var DEP6_classifier = ee.Classifier.smileRandomForest(250).train({
+  features: DEP6_trainingSample,
+  classProperty: 'class',
+  inputProperties: DEP6_bands
+});
+
+// 4. Classify the 3DEP image
+var DEP6_classified = NAIP_3DEP_CHM_nofocal_1m.classify(DEP6_classifier);
+
+// 5. Mask with NLCDmask
+var DEP6_classifiedMask = NLCDmask.map(function(image) {
+  return DEP6_classified.mask(image).clip(WGEW);
+});
+var DEP6_classifiedMask_median = DEP6_classifiedMask.median();
+
+// 6. Accuracy assessment (70/30)
+var DEP6_validation = DEP6_trainingSample.randomColumn('random', 42);
+var DEP6_trainSet = DEP6_validation.filter(ee.Filter.lt('random', 0.7));
+var DEP6_testSet = DEP6_validation.filter(ee.Filter.gte('random', 0.7));
+
+var DEP6_trainedClassifier = ee.Classifier.smileRandomForest(250).train({
+  features: DEP6_trainSet,
+  classProperty: 'class',
+  inputProperties: DEP6_bands
+});
+
+var DEP6_validated = DEP6_testSet.classify(DEP6_trainedClassifier);
+var DEP6_confusionMatrix = DEP6_validated.errorMatrix('class', 'classification', [0, 1, 2, 3, 4, 5]);
+print('Confusion Matrix (3DEP - CHM) 6 classes:', DEP6_confusionMatrix);
+print('Overall Accuracy (3DEP - CHM) 6 classes:', DEP6_confusionMatrix.accuracy());
+print('Kappa (3DEP - CHM) 6 classes:', DEP6_confusionMatrix.kappa());
+print('User\'s Accuracy (3DEP - CHM) 6 classes:', DEP6_confusionMatrix.consumersAccuracy());
+print('Producer\'s Accuracy (3DEP - CHM) 6 classes:', DEP6_confusionMatrix.producersAccuracy());
+add7030(DEP6_confusionMatrix, '3DEP CHM + NAIP', 6);   // -> accuracy table
+
+// 7. Apply CHM mask
+var DEP6_classified_masked = DEP6_classifiedMask_median.updateMask(mask_mlra41Mosaic);
+Map.addLayer(DEP6_classified_masked,
+  {min: 0, max: 5, palette: ['white','blue','green','yellow','red','black']},
+  '3DEP masked classification - 6 classes', false);
+
+// Majority filter (3x3)
+var DEP6_majorityFiltered = DEP6_classified_masked.focal_mode({
+  radius: 0.5,
+  units: 'pixels',
+  iterations: 1
+});
+Map.addLayer(DEP6_majorityFiltered,
+  {min: 0, max: 5, palette: ['white','blue','green','yellow','red','black']},
+  '3DEP Majority Filtered Classification - 6 classes', false);
+
+// Export
+Export.image.toDrive({
+  image: DEP6_classified_masked.byte(),
+  description: '3DEP_Classification_6classes',
+  folder: 'EarthEngineExports',
+  fileNamePrefix: '3DEP_Classification_6classes',
+  region: figure3_boundary,
+  scale: 1,
+  crs: 'EPSG:32612',
+  maxPixels: 10000000000000,
+  fileFormat: 'GeoTIFF'
+});
+
+// Band importance
+print('Band Importance (NAIP-3DEP) 6 classes:',
+      ee.Dictionary(DEP6_classifier.explain().get('importance')));
+
+// ---------------- 5-fold cross-validation ----------------
+var DEP6_k = 5;
+var DEP6_withFolds = DEP6_trainingSample.randomColumn('random', 42)
+  .map(function(feature) {
+    return feature.set('fold', ee.Number(feature.get('random')).multiply(DEP6_k).floor());
+  });
+
+// 5-fold CV using the shared runKfold() (same seed and class order for every model)
+var DEP6_kfoldResults = runKfold(DEP6_trainingSample, 'class', DEP6_bands, 6, 5);
+print('3DEP 6 K-Fold Cross-Validation Results:', DEP6_kfoldResults);
+addKfoldRows(DEP6_kfoldResults, '3DEP CHM + NAIP', 6);   // -> accuracy table
+
+print('3DEP 6 Average K-Fold Accuracy:', ee.List(DEP6_kfoldResults).map(function(d) {
+  return ee.Dictionary(d).get('accuracy'); }).reduce(ee.Reducer.mean()));
+print('3DEP 6 Average K-Fold Kappa:', ee.List(DEP6_kfoldResults).map(function(d) {
+  return ee.Dictionary(d).get('kappa'); }).reduce(ee.Reducer.mean()));
+
+// Mean PA / UA per class across folds
+var DEP6_perFoldPA = ee.List(DEP6_kfoldResults).map(function(d) {
+  return ee.Array(ee.Dictionary(d).get('producersAccuracy')).transpose().toList().get(0);
+});
+var DEP6_perFoldUA = ee.List(DEP6_kfoldResults).map(function(d) {
+  return ee.Dictionary(d).get('usersAccuracy');
+});
+var DEP6_meanPA = ee.List.sequence(0, 5).map(function(c) {
+  return DEP6_perFoldPA.map(function(f) { return ee.List(f).get(c); }).reduce(ee.Reducer.mean());
+});
+var DEP6_meanUA = ee.List.sequence(0, 5).map(function(c) {
+  return DEP6_perFoldUA.map(function(f) { return ee.List(f).get(c); }).reduce(ee.Reducer.mean());
+});
+print('Mean Producer’s Accuracy per class: 3DEP 6', DEP6_meanPA);
+print('Mean User’s Accuracy per class: 3DEP 6', DEP6_meanUA);
+
+// ###################### END 6-CLASS MODELS ######################
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+/*
+
+
+
+
+// Function to compute area (m²) per class within a region
+function getClassArea(image, region) {
+  // Clip image to region
+  image = image.clip(region);
+
+  // Pixel area as weight
+  var pixelArea = ee.Image.pixelArea();
+
+  // IMPORTANT: Weight band first, then the group (class) band
+  var weightedImage = pixelArea.addBands(image.rename('class'));
+
+  // Compute grouped area (weighted sum)
+  var stats = weightedImage.reduceRegion({
+    reducer: ee.Reducer.sum().group({
+      groupField: 1,  // 'class' band index = 1
+      groupName: 'class'
+    }),
+    geometry: region,
+    scale: 1,        // match UAV resolution
+    maxPixels: 1e13
+  });
+
+  // Extract groups list (one per class)
+  var groups = ee.List(stats.get('groups'));
+
+  // Format output as class → area
+  var classAreas = groups.map(function(g) {
+    g = ee.Dictionary(g);
+    return ee.Dictionary({
+      'class': g.get('class'),
+      'area_m2': g.get('sum')
+    });
+  });
+
+  return classAreas;
+}
+
+// UAV_CHM extent
+var uavExtent = UAV_CHM.geometry();
+
+// Compute area per class (m²)
+var uavArea = getClassArea(UAV_classified_masked, uavExtent);
+var SkySkopesArea = getClassArea(SkySkopes_classified_masked, uavExtent);
+var threeDEPArea = getClassArea(threeDEP_classified_masked, uavExtent);
+
+// Print results
+print({'UAV Area per Class (m²)': uavArea});
+print({'SkySkopes Area per Class (m²)': SkySkopesArea});
+print({'3DEP Area per Class (m²)': threeDEPArea});
+
+
+
+
+// Convert area list to FeatureCollection with a dataset label
+function listToFeatureCollection(areaList, label) {
+  return ee.FeatureCollection(areaList.map(function(d) {
+    d = ee.Dictionary(d);
+    return ee.Feature(null, {
+      'class': d.get('class'),
+      'area_m2': d.get('area_m2'),
+      'dataset': label
+    });
+  }));
+}
+
+// Convert both datasets
+var uavFC = listToFeatureCollection(uavArea, 'UAV');
+var skyFC = listToFeatureCollection(SkySkopesArea, 'SkySkopes');
+var threeFC = listToFeatureCollection(threeDEPArea, '3DEP');
+
+
+
+var uavFC = listToFeatureCollection(uavArea, 'UAV')
+              .filter(ee.Filter.neq('class', 1));
+
+var skyFC = listToFeatureCollection(SkySkopesArea, 'SkySkopes')
+              .filter(ee.Filter.neq('class', 1));
+
+var threeFC = listToFeatureCollection(threeDEPArea, '3DEP')
+              .filter(ee.Filter.neq('class', 1));
+
+// Merge into one FeatureCollection
+var combinedFC = uavFC.merge(skyFC).merge(threeFC);
+
+// Print to verify
+print('Combined Area Table', combinedFC);
+
+
+
+
+
+// Bar chart: x-axis = class, y-axis = area, series = dataset
+var chart = ui.Chart.feature.groups({
+  features: combinedFC,
+  xProperty: 'class',
+  yProperty: 'area_m2',
+  seriesProperty: 'dataset'
+})
+.setChartType('ColumnChart')
+.setOptions({
+  title: 'Area per Class (m²)',
+  hAxis: {title: 'Class'},
+  vAxis: {title: 'Area (m²)'},
+  colors: ['#1f77b4', '#ff7f0e',"green"], // UAV blue, SkySkopes orange
+  legend: {position: 'top'}
+});
+
+// Display chart
+print(chart);
+
+
+
+
+
+
+
+
+
+
+
+// Function to extract CHM values per class
+function extractCHMperClass(CHMimage, classMask, region) {
+
+  // Add class mask as a band named 'class'
+  var stacked = CHMimage.rename('CHM').addBands(classMask.rename('class'));
+
+  // Sample pixels
+  var samples = stacked.sample({
+    region: region,
+    scale: 1,       // match UAV resolution
+    geometries: false,
+    tileScale: 4
+  });
+
+  return samples;   // returns FeatureCollection with CHM + class
+}
+
+
+
+
+var uavSamples  = extractCHMperClass(CHM_UAV_nofocal_1m, UAV_classified_masked, uavExtent)
+                    .map(function(f){ return f.set('dataset', 'UAV'); });
+
+var skySamples  = extractCHMperClass(CHM_SkySkopes_nofocal_1m, SkySkopes_classified_masked, uavExtent)
+                    .map(function(f){ return f.set('dataset', 'SkySkopes'); });
+
+var threeSamples = extractCHMperClass(WGEW_nofocal_mosaic_1m, threeDEP_classified_masked, uavExtent)
+                    .map(function(f){ return f.set('dataset', '3DEP'); });
+
+// Merge all
+var allSamples = uavSamples.merge(skySamples).merge(threeSamples);
+
+print("CHM Samples (per class and dataset)", allSamples.limit(10));
+
+
+
+
+Export.table.toDrive({
+  collection: uavSamples,
+  description: 'UAV_CHM_per_class',
+  fileFormat: 'CSV'
+});
+
+
+
+Export.table.toDrive({
+  collection: skySamples,
+  description: 'SkySkopes_CHM_per_class',
+  fileFormat: 'CSV'
+});
+
+
+
+Export.table.toDrive({
+  collection: threeSamples,
+  description: 'threeDEP_CHM_per_class',
+  fileFormat: 'CSV'
+});
+
+
+
+var allSamples = uavSamples.merge(skySamples).merge(threeSamples);
+
+Export.table.toDrive({
+  collection: allSamples,
+  description: 'ALL_CHM_per_class_all_datasets',
+  fileFormat: 'CSV'
+});
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+*/
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+/*
+
+
+
+
+//UAV+NAIP - 6 classes
+// Filter out Mesquite and Creosote from UAV_training_41
+// Merge with UAV_training_41_dustin
+var merged = training_UAV_41.merge(training_UAV_41_dustin);
+
+// Remove "Unimportant" from merged
+var merged_noUnimportant = merged.filter(ee.Filter.neq('MERGE_SRC', 'Unimportant'))
+                                 .filter(ee.Filter.neq('species', 'Unimportant'));
+
+
+
+
+// Define combined species-to-class dictionary
+var speciesToClassCombined = {
+  "Bareground": 0,
+  "Grass": 0,
+  "Mesquite": 1,
+  "Creosote": 2,
+  "Acacia": 3,
+  "Rhus":4,
+  "Riparian":5
+};
+
+// Apply class mapping
+var merged_labeled = merged_noUnimportant.map(function(feature) {
+  var label = ee.Algorithms.If(
+    feature.propertyNames().contains('species'),
+    feature.get('species'),
+    feature.get('MERGE_SRC')
+  );
+  var classValue = ee.Dictionary(speciesToClassCombined).get(ee.String(label));
+  return ee.Algorithms.If(
+    classValue !== null,
+    feature.set('class', classValue),
+    null
+  );
+}).filter(ee.Filter.notNull(['class']));
+
+Map.addLayer(merged_labeled, {color: 'yellow'}, 'Merged Labeled Data', false);
+print('Class distribution (merged):', merged_labeled.aggregate_histogram('class'));
+
+
+// 6. Standardize training features
+var modifyFeature = function(feature) {
+  return ee.Feature(feature.geometry()).set({
+    'class': feature.get('class'),
+    'system:index': feature.id()
+  });
+};
+
+var trainingPointsWithClass = merged_labeled.map(modifyFeature);
+print('Final training FeatureCollection with numeric classes:', trainingPointsWithClass.limit(10));
+print('Training points count:', trainingPointsWithClass.size());
+
+// Count the number of training points per class
+var classCounts = trainingPointsWithClass.aggregate_histogram('class');
+print('Training point count per class:', classCounts);
+var classCounts = trainingPointsWithClass.aggregate_histogram('species');
+print('Training point count per species:', classCounts);
+
+
+print('UAV raster bounds:', NAIP_UAV_CHM_nofocal_1m.geometry());
+print('Training points bounds:', trainingPointsWithClass.geometry());
+
+
+// ---------------------- UAV_CHM --------------------------
+// 1. Get band names
+var UAV_bands = NAIP_UAV_CHM_nofocal_1m.bandNames();
+
+// 2. Sample training data
+var UAV_trainingSample = NAIP_UAV_CHM_nofocal_1m.sampleRegions({
+  collection: trainingPointsWithClass,
+  properties: ['class'],
+  scale: 1,
+  geometries: true
+});
+
+// 3. Train classifier
+var UAV_classifier = ee.Classifier.smileRandomForest(250).train({
+  features: UAV_trainingSample,
+  classProperty: 'class',
+  inputProperties: UAV_bands
+});
+
+// 4. Classify the UAV image
+var UAV_classified = NAIP_UAV_CHM_nofocal_1m.classify(UAV_classifier);
+
+// 5. Mask with NLCDmask
+var UAV_classifiedMask = NLCDmask.map(function(image) {
+  return UAV_classified.mask(image).clip(WGEW);  // Replace with your region if different
+});
+var UAV_classifiedMask_median = UAV_classifiedMask.median();
+
+// 6. Accuracy assessment
+var UAV_validation = UAV_trainingSample.randomColumn('random');
+var UAV_trainSet = UAV_validation.filter(ee.Filter.lt('random', 0.7));
+var UAV_testSet = UAV_validation.filter(ee.Filter.gte('random', 0.7));
+
+var UAV_trainedClassifier = ee.Classifier.smileRandomForest(250).train({
+  features: UAV_trainSet,
+  classProperty: 'class',
+  inputProperties: UAV_bands
+});
+
+var UAV_validated = UAV_testSet.classify(UAV_trainedClassifier);
+var UAV_confusionMatrix = UAV_validated.errorMatrix('class', 'classification');
+print('Confusion Matrix (UAV - CHM):', UAV_confusionMatrix);
+print('Overall Accuracy (UAV - CHM):', UAV_confusionMatrix.accuracy());
+
+//Print user's accuracy (precision)
+print('User\'s Accuracy (WGEW - CHM):', UAV_confusionMatrix.consumersAccuracy());
+
+// Print producer's accuracy (recall)
+print('Producer\'s Accuracy (WGEW - CHM):', UAV_confusionMatrix.producersAccuracy());
+// 7. Apply CHM mask if available
+var UAV_classified_masked = UAV_classifiedMask_median.updateMask(chmMask_UAV);  // Optional mask
+print(UAV_classified,'UAV_classified')
+print(UAV_classified_masked,'UAV_classified_masked')
+Map.addLayer(UAV_classified_masked, 
+  {min: 1, max: 6, palette: ['white','blue','green','yellow','red','black']}, 
+  'UAV masked classification - 6 classes', false);
+
+
+
+
+
+// Show band importance for ONAQ
+var UAV_classifier_importance = ee.Dictionary(UAV_classifier.explain().get('importance'));
+print('Band Importance (NAIP-UAV): UAV 6', UAV_classifier_importance);
+
+
+
+
+//UAV majority filter
+// 5.5. Apply majority filter (3x3 kernel)
+var majorityFiltered = UAV_classified_masked.focal_mode({
+  radius: 0.5,  // pixel radius; 1 = 3x3 window
+  units: 'pixels',
+  iterations: 1
+});
+
+
+
+
+Map.addLayer(majorityFiltered,   
+  {min: 1, max: 6, palette: ['white','blue','green','yellow','red','black']}, 
+  'UAV Majority Filtered Classification - 6 classes', false);
+
+// Export the masked classification image to Google Drive
+Export.image.toDrive({
+  image: UAV_classified_masked.byte(),
+  description: 'UAV_Classification_6classes',
+  folder: 'EarthEngineExports',  // Optional: specify your Drive folder
+  fileNamePrefix: 'UAV_Classification_6classes',
+  region: UAV_classified_masked.clip(figure3_boundary),  // or define a specific geometry
+  scale: 1,  // Adjust scale to your image resolution (e.g., 1 for UAV imagery)
+  crs: 'EPSG:32612',  // Coordinate reference system, change if needed
+  maxPixels: 10000000000000 ,
+  fileFormat: 'GeoTIFF'  
+});
+
+
+
+
+var k = 5;
+
+// Add fold assignment using random number
+var trainingWithFolds = UAV_trainingSample.randomColumn('random')
+  .map(function(feature) {
+    var fold = ee.Number(feature.get('random')).multiply(k).floor();
+    return feature.set('fold', fold);
+  });
+
+
+
+
+
+// 5-fold CV using the shared runKfold() (same seed and class order for every model)
+var kfoldResults = runKfold(UAV_trainingSample, 'class', UAV_bands, 6, 5);
+
+print('UAV 6 K-Fold Cross-Validation Results:', kfoldResults);
+
+// Extract average accuracy
+var avgAccuracy = ee.List(kfoldResults).map(function(d) {
+  return ee.Dictionary(d).get('accuracy');
+}).reduce(ee.Reducer.mean());
+
+print('UAV 6 Average K-Fold Accuracy:', avgAccuracy);
+
+// Extract average kappa
+var avgKappa = ee.List(kfoldResults).map(function(d) {
+  return ee.Dictionary(d).get('kappa');
+}).reduce(ee.Reducer.mean());
+
+print('UAV 6 Average K-Fold Kappa:', avgKappa);
+
+
+
+
+
+
+
+
+
+
+// Helper to convert nested producersAccuracy arrays to 1D lists per fold
+var perFoldPA = ee.List(kfoldResults).map(function(d) {
+  var paArray = ee.Array(ee.Dictionary(d).get('producersAccuracy')); // shape [6,1]
+  return paArray.transpose().toList().get(0);  // convert to 1D list of numbers
+});
+
+var perFoldUA = ee.List(kfoldResults).map(function(d) {
+  return ee.Dictionary(d).get('usersAccuracy');  // already List(6)
+});
+
+
+
+// Number of classes
+var numClasses = 6;
+
+// Transpose: gather lists of per-fold accuracies by class
+var paByClass = ee.List.sequence(0, numClasses - 1).map(function(classIndex) {
+  return perFoldPA.map(function(foldPA) {
+    return ee.List(foldPA).get(classIndex);
+  });
+});
+
+var uaByClass = ee.List.sequence(0, numClasses - 1).map(function(classIndex) {
+  return perFoldUA.map(function(foldUA) {
+    return ee.List(foldUA).get(classIndex);
+  });
+});
+
+
+// Calculate mean per class
+var meanPAperClass = paByClass.map(function(classList) {
+  return ee.List(classList).reduce(ee.Reducer.mean());
+});
+
+var meanUAperClass = uaByClass.map(function(classList) {
+  return ee.List(classList).reduce(ee.Reducer.mean());
+});
+
+print('Mean Producer’s Accuracy per class: UAV 6', meanPAperClass);
+print('Mean User’s Accuracy per class: UAV 6', meanUAperClass);
+
+
+
+
+
+
+*/
+
+
+
+
+
+
+
+
+
+
+
+
+
+//UAV+NAIP - 3 classes
+
+
+// Filter out Mesquite and Creosote from UAV_training_41
+// Merge with UAV_training_41_dustin
+var merged = training_UAV_41.merge(training_UAV_41_dustin);
+
+// Remove "Unimportant" from merged
+var merged_noUnimportant = merged.filter(ee.Filter.neq('MERGE_SRC', 'Unimportant'))
+                                 .filter(ee.Filter.neq('species', 'Unimportant'));
+
+
+
+// Define combined species-to-class dictionary
+var speciesToClassCombined = {
+  "Bareground": 0,
+  "Grass": 0,
+  "Mesquite": 1,
+  "Creosote": 2,
+  "Acacia": 0,
+  "Rhus": 0,
+  "Riparian": 0
+};
+
+// Apply class mapping
+var merged_labeled = merged_noUnimportant.map(function(feature) {
+  var label = ee.Algorithms.If(
+    feature.propertyNames().contains('species'),
+    feature.get('species'),
+    feature.get('MERGE_SRC')
+  );
+  var classValue = ee.Dictionary(speciesToClassCombined).get(ee.String(label));
+  return ee.Algorithms.If(
+    classValue !== null,
+    feature.set('class', classValue),
+    null
+  );
+}).filter(ee.Filter.notNull(['class']));
+
+Map.addLayer(merged_labeled, {color: 'yellow'}, 'Merged Labeled Data', false);
+print('Class distribution (merged):', merged_labeled.aggregate_histogram('class'));
+
+
+// 6. Standardize training features
+var modifyFeature = function(feature) {
+  return ee.Feature(feature.geometry()).set({
+    'class': feature.get('class'),
+    'system:index': feature.id()
+  });
+};
+
+var trainingPointsWithClass = merged_labeled.map(modifyFeature);
+print('Final training FeatureCollection with numeric classes:', trainingPointsWithClass.limit(10));
+print('Training points count:', trainingPointsWithClass.size());
+
+// Count the number of training points per class
+var classCounts = trainingPointsWithClass.aggregate_histogram('class');
+print('Training point count per class:', classCounts);
+var classCounts = trainingPointsWithClass.aggregate_histogram('species');
+print('Training point count per species:', classCounts);
+
+
+print('UAV raster bounds:', NAIP_UAV_CHM_nofocal_1m.geometry());
+print('Training points bounds:', trainingPointsWithClass.geometry());
+
+
+// ---------------------- UAV_CHM --------------------------
+// 1. Get band names
+var UAV_bands = NAIP_UAV_CHM_nofocal_1m.bandNames();
+
+// 2. Sample training data
+var UAV_trainingSample = NAIP_UAV_CHM_nofocal_1m.sampleRegions({
+  collection: trainingPointsWithClass,
+  properties: ['class'],
+  scale: 1,
+  geometries: true
+});
+
+// 3. Train classifier
+var UAV_classifier = ee.Classifier.smileRandomForest(250).train({
+  features: UAV_trainingSample,
+  classProperty: 'class',
+  inputProperties: UAV_bands
+});
+
+// 4. Classify the UAV image
+var UAV_classified = NAIP_UAV_CHM_nofocal_1m.classify(UAV_classifier);
+
+// 5. Mask with NLCDmask
+var UAV_classifiedMask = NLCDmask.map(function(image) {
+  return UAV_classified.mask(image).clip(WGEW);  // Replace with your region if different
+});
+var UAV_classifiedMask_median = UAV_classifiedMask.median();
+
+// 6. Accuracy assessment
+var UAV_validation = UAV_trainingSample.randomColumn('random');
+var UAV_trainSet = UAV_validation.filter(ee.Filter.lt('random', 0.7));
+var UAV_testSet = UAV_validation.filter(ee.Filter.gte('random', 0.7));
+
+var UAV_trainedClassifier = ee.Classifier.smileRandomForest(250).train({
+  features: UAV_trainSet,
+  classProperty: 'class',
+  inputProperties: UAV_bands
+});
+
+var UAV_validated = UAV_testSet.classify(UAV_trainedClassifier);
+var UAV_confusionMatrix = UAV_validated.errorMatrix('class', 'classification');
+print('Confusion Matrix (UAV - CHM): Dustin_Training', UAV_confusionMatrix);
+add7030(UAV_confusionMatrix, 'UAV CHM + NAIP', 3);   // -> accuracy table
+//print('Overall Accuracy (UAV - CHM): Dustin_Training', UAV_confusionMatrix.accuracy());
+
+// Print user's accuracy (precision)
+//print('User\'s Accuracy (WGEW - CHM): Dustin_Training', UAV_confusionMatrix.consumersAccuracy());
+
+// Print producer's accuracy (recall)
+//print('Producer\'s Accuracy (WGEW - CHM): Dustin_Training', UAV_confusionMatrix.producersAccuracy());
+// 7. Apply CHM mask if available
+var UAV_classified_masked = UAV_classifiedMask_median.updateMask(chmMask_UAV);  // Optional mask
+print(UAV_classified,'UAV_classified')
+print(UAV_classified_masked,'UAV_classified_masked')
+Map.addLayer(UAV_classified_masked, 
+  {min: 0, max: 2, palette: ['white','blue','green']}, 
+  'UAV masked classification 3 classes ', false);
+
+
+
+
+
+
+
+// Show band importance for ONAQ
+var UAV_classifier_importance = ee.Dictionary(UAV_classifier.explain().get('importance'));
+print('Band Importance (NAIP-UAV): Dustin_Training', UAV_classifier_importance);
+
+
+
+
+
+
+// Export the masked classification image to Google Drive
+Export.image.toDrive({
+  image: UAV_classified_masked.byte(),
+  description: 'UAV_Classification_3classes',
+  folder: 'EarthEngineExports',  // Optional: specify your Drive folder
+  fileNamePrefix: 'UAV_Classification_3classes',
+  region: UAV_classified_masked.clip(figure3_boundary),  // or define a specific geometry
+  scale: 1,  // Adjust scale to your image resolution (e.g., 1 for UAV imagery)
+  crs: 'EPSG:32612',  // Coordinate reference system, change if needed
+  maxPixels: 10000000000000,
+  fileFormat: 'GeoTIFF'  
+});
+
+
+
+
+
+
+
+var k = 5;
+
+// Add fold assignment using random number
+var trainingWithFolds = UAV_trainingSample.randomColumn('random')
+  .map(function(feature) {
+    var fold = ee.Number(feature.get('random')).multiply(k).floor();
+    return feature.set('fold', fold);
+  });
+
+
+
+
+
+// 5-fold CV using the shared runKfold() (same seed and class order for every model)
+var kfoldResults = runKfold(UAV_trainingSample, 'class', UAV_bands, 3, 5);
+
+
+
+print('UAV 3 K-Fold Cross-Validation Results:', kfoldResults);
+addKfoldRows(kfoldResults, 'UAV CHM + NAIP', 3);   // -> accuracy table
+
+// Extract average accuracy
+var avgAccuracy = ee.List(kfoldResults).map(function(d) {
+  return ee.Dictionary(d).get('accuracy');
+}).reduce(ee.Reducer.mean());
+
+print('UAV 3 Average K-Fold Accuracy:', avgAccuracy);
+
+// Extract average kappa
+var avgKappa = ee.List(kfoldResults).map(function(d) {
+  return ee.Dictionary(d).get('kappa');
+}).reduce(ee.Reducer.mean());
+
+print('UAV 3 Average K-Fold Kappa:', avgKappa);
+
+
+
+
+
+
+
+
+
+
+// Helper to convert nested producersAccuracy arrays to 1D lists per fold
+var perFoldPA = ee.List(kfoldResults).map(function(d) {
+  var paArray = ee.Array(ee.Dictionary(d).get('producersAccuracy')); // shape [6,1]
+  return paArray.transpose().toList().get(0);  // convert to 1D list of numbers
+});
+
+var perFoldUA = ee.List(kfoldResults).map(function(d) {
+  return ee.Dictionary(d).get('usersAccuracy');  // already List(6)
+});
+
+
+
+// Number of classes
+var numClasses = 3;
+
+// Transpose: gather lists of per-fold accuracies by class
+var paByClass = ee.List.sequence(0, numClasses - 1).map(function(classIndex) {
+  return perFoldPA.map(function(foldPA) {
+    return ee.List(foldPA).get(classIndex);
+  });
+});
+
+var uaByClass = ee.List.sequence(0, numClasses - 1).map(function(classIndex) {
+  return perFoldUA.map(function(foldUA) {
+    return ee.List(foldUA).get(classIndex);
+  });
+});
+
+
+// Calculate mean per class
+var meanPAperClass = paByClass.map(function(classList) {
+  return ee.List(classList).reduce(ee.Reducer.mean());
+});
+
+var meanUAperClass = uaByClass.map(function(classList) {
+  return ee.List(classList).reduce(ee.Reducer.mean());
+});
+
+print('Mean Producer’s Accuracy per class: UAV 3', meanPAperClass);
+print('Mean User’s Accuracy per class: UAV 3', meanUAperClass);
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+//SkySkopes+NAIP - 6 classes
+
+/*
+var speciesToClass = {
+  "Bareground": 0,
+  "Grass": 0,
+  "Mesquite": 1,
+  "Creosote": 2,
+  "Acacia": 0,
+  "Rhus": 0,
+  "Riparian": 0
+};
+
+*/
+//classify based on 5 classes
+
+
+
+
+
+
+/*
+
+//UAV+NAIP - 3 classes
+
+
+// Filter out Mesquite and Creosote from UAV_training_41
+// Merge with UAV_training_41_dustin
+var merged = training_SkySkopes_41.merge(training_SkySkopes_41_dustin);
+
+// Remove "Unimportant" from merged
+var merged_noUnimportant = merged.filter(ee.Filter.neq('MERGE_SRC', 'Unimportant'))
+                                 .filter(ee.Filter.neq('species', 'Unimportant'));
+
+
+
+
+// Define combined species-to-class dictionary
+var speciesToClassCombined = {
+  "Bareground": 0,
+  "Grass": 0,
+  "Mesquite": 1,
+  "Creosote": 2,
+  "Acacia": 3,
+  "Rhus":4,
+  "Riparian":5
+};
+
+// Apply class mapping
+var merged_labeled = merged_noUnimportant.map(function(feature) {
+  var label = ee.Algorithms.If(
+    feature.propertyNames().contains('species'),
+    feature.get('species'),
+    feature.get('MERGE_SRC')
+  );
+  var classValue = ee.Dictionary(speciesToClassCombined).get(ee.String(label));
+  return ee.Algorithms.If(
+    classValue !== null,
+    feature.set('class', classValue),
+    null
+  );
+}).filter(ee.Filter.notNull(['class']));
+
+Map.addLayer(merged_labeled, {color: 'yellow'}, 'Merged Labeled Data', false);
+print('Class distribution (merged):', merged_labeled.aggregate_histogram('class'));
+
+
+// 6. Standardize training features
+var modifyFeature = function(feature) {
+  return ee.Feature(feature.geometry()).set({
+    'class': feature.get('class'),
+    'system:index': feature.id()
+  });
+};
+
+var trainingPointsWithClass = merged_labeled.map(modifyFeature);
+print('SkySkopes Final training FeatureCollection with numeric classes:', trainingPointsWithClass.limit(10));
+print('SkySkopes Training points count:', trainingPointsWithClass.size());
+
+// Count the number of training points per class
+var classCounts = trainingPointsWithClass.aggregate_histogram('class');
+print('SkySkopes Training point count per class:', classCounts);
+var classCounts = trainingPointsWithClass.aggregate_histogram('species');
+print('SkySkopes Training point count per species:', classCounts);
+
+
+print('SkySkopes raster bounds:', NAIP_SkySkopes_CHM_nofocal_1m.geometry());
+print('SkySkopes Training points bounds:', trainingPointsWithClass.geometry());
+
+
+// ---------------------- SkySkopes_CHM --------------------------
+// 1. Get band names
+var SkySkopes_bands = NAIP_SkySkopes_CHM_nofocal_1m.bandNames();
+
+// 2. Sample training data
+var SkySkopes_trainingSample = NAIP_SkySkopes_CHM_nofocal_1m.sampleRegions({
+  collection: trainingPointsWithClass,
+  properties: ['class'],
+  scale: 1,
+  geometries: true
+});
+
+// 3. Train classifier
+var SkySkopes_classifier = ee.Classifier.smileRandomForest(250).train({
+  features: SkySkopes_trainingSample,
+  classProperty: 'class',
+  inputProperties: SkySkopes_bands
+});
+
+// 4. Classify the SkySkopes image
+var SkySkopes_classified = NAIP_SkySkopes_CHM_nofocal_1m.classify(SkySkopes_classifier);
+
+// 5. Mask with NLCDmask
+var SkySkopes_classifiedMask = NLCDmask.map(function(image) {
+  return SkySkopes_classified.mask(image).clip(WGEW);  // Replace with your region if different
+});
+var SkySkopes_classifiedMask_median = SkySkopes_classifiedMask.median();
+
+// 6. Accuracy assessment
+var SkySkopes_validation = SkySkopes_trainingSample.randomColumn('random');
+var SkySkopes_trainSet = SkySkopes_validation.filter(ee.Filter.lt('random', 0.7));
+var SkySkopes_testSet = SkySkopes_validation.filter(ee.Filter.gte('random', 0.7));
+
+var SkySkopes_trainedClassifier = ee.Classifier.smileRandomForest(250).train({
+  features: SkySkopes_trainSet,
+  classProperty: 'class',
+  inputProperties: SkySkopes_bands
+});
+
+var SkySkopes_validated = SkySkopes_testSet.classify(SkySkopes_trainedClassifier);
+var SkySkopes_confusionMatrix = SkySkopes_validated.errorMatrix('class', 'classification');
+print('Confusion Matrix (SkySkopes  - CHM):', SkySkopes_confusionMatrix);
+print('Overall Accuracy (SkySkopes  - CHM):', SkySkopes_confusionMatrix.accuracy());
+
+// Print user's accuracy (precision)
+//print('User\'s Accuracy (SkySkopes  - CHM):', SkySkopes_confusionMatrix.consumersAccuracy());
+
+// Print producer's accuracy (recall)
+//print('Producer\'s Accuracy (SkySkopes  - CHM):', SkySkopes_confusionMatrix.producersAccuracy());
+// 7. Apply CHM mask if available
+var SkySkopes_classified_masked = SkySkopes_classifiedMask_median.updateMask(chmMask_SkySkopes);  // was chmMask_3DEP  // Optional mask
+print(SkySkopes_classified,'SkySkopes _classified')
+print(SkySkopes_classified_masked,'SkySkopes _classified_masked')
+Map.addLayer(SkySkopes_classified_masked, 
+  {min: 1, max: 6, palette: ['white','blue','green','yellow','red','black']}, 
+  'SkySkopes  masked classification - 6 classes', false);
+
+
+
+
+
+
+
+
+
+
+
+//UAV majority filter
+// 5.5. Apply majority filter (3x3 kernel)
+var majorityFiltered = SkySkopes_classified_masked.focal_mode({
+  radius: 0.5,  // pixel radius; 1 = 3x3 window
+  units: 'pixels',
+  iterations: 1
+});
+
+
+
+
+Map.addLayer(majorityFiltered,   
+  {min: 1, max: 6, palette: ['white','blue','green','yellow','red','black']}, 
+  'SkySkopes Majority Filtered Classification - 6 classes', false);
+
+
+// Export the masked classification image to Google Drive
+Export.image.toDrive({
+  image: SkySkopes_classified_masked.byte(),
+  description: 'SkySkopes_Classification_6classes',
+  folder: 'EarthEngineExports',  // Optional: specify your Drive folder
+  fileNamePrefix: 'SkySkopes_Classification_6classes',
+  region: SkySkopes_classified_masked.clip(figure3_boundary),  // or define a specific geometry
+  scale: 1,  // Adjust scale to your image resolution (e.g., 1 for UAV imagery)
+  crs: 'EPSG:32612',  // Coordinate reference system, change if needed
+  maxPixels: 10000000000000,
+  fileFormat: 'GeoTIFF'  
+});
+
+
+
+// Show band importance for ONAQ
+var SkySkopes_classifier_importance = ee.Dictionary(SkySkopes_classifier.explain().get('importance'));
+print('Band Importance (NAIP-SkySkopes ):', SkySkopes_classifier_importance);
+
+
+
+
+
+
+
+var k = 5;
+
+// Add fold assignment using random number
+var trainingWithFolds = SkySkopes_trainingSample.randomColumn('random')
+  .map(function(feature) {
+    var fold = ee.Number(feature.get('random')).multiply(k).floor();
+    return feature.set('fold', fold);
+  });
+
+
+
+
+
+// 5-fold CV using the shared runKfold() (same seed and class order for every model)
+var kfoldResults = runKfold(SkySkopes_trainingSample, 'class', SkySkopes_bands, 6, 5);
+
+print('SkySkopes 6 K-Fold Cross-Validation Results:', kfoldResults);
+
+// Extract average accuracy
+var avgAccuracy = ee.List(kfoldResults).map(function(d) {
+  return ee.Dictionary(d).get('accuracy');
+}).reduce(ee.Reducer.mean());
+
+print('SkySkopes 6 Average K-Fold Accuracy:', avgAccuracy);
+
+// Extract average kappa
+var avgKappa = ee.List(kfoldResults).map(function(d) {
+  return ee.Dictionary(d).get('kappa');
+}).reduce(ee.Reducer.mean());
+
+print('SkySkopes 6 Average K-Fold Kappa:', avgKappa);
+
+
+
+
+
+
+
+
+
+
+// Helper to convert nested producersAccuracy arrays to 1D lists per fold
+var perFoldPA = ee.List(kfoldResults).map(function(d) {
+  var paArray = ee.Array(ee.Dictionary(d).get('producersAccuracy')); // shape [6,1]
+  return paArray.transpose().toList().get(0);  // convert to 1D list of numbers
+});
+
+var perFoldUA = ee.List(kfoldResults).map(function(d) {
+  return ee.Dictionary(d).get('usersAccuracy');  // already List(6)
+});
+
+
+
+// Number of classes
+var numClasses = 6;
+
+// Transpose: gather lists of per-fold accuracies by class
+var paByClass = ee.List.sequence(0, numClasses - 1).map(function(classIndex) {
+  return perFoldPA.map(function(foldPA) {
+    return ee.List(foldPA).get(classIndex);
+  });
+});
+
+var uaByClass = ee.List.sequence(0, numClasses - 1).map(function(classIndex) {
+  return perFoldUA.map(function(foldUA) {
+    return ee.List(foldUA).get(classIndex);
+  });
+});
+
+
+// Calculate mean per class
+var meanPAperClass = paByClass.map(function(classList) {
+  return ee.List(classList).reduce(ee.Reducer.mean());
+});
+
+var meanUAperClass = uaByClass.map(function(classList) {
+  return ee.List(classList).reduce(ee.Reducer.mean());
+});
+
+print('Mean Producer’s Accuracy per class: SkySkopes 6', meanPAperClass);
+print('Mean User’s Accuracy per class: SkySkopes 6', meanUAperClass);
+
+
+*/
+
+
+
+
+
+
+
+
+
+
+
+
+//SkySkopes classify based on 3 classes
+// Filter out Mesquite and Creosote from UAV_training_41
+// Merge with UAV_training_41_dustin
+var merged = training_SkySkopes_41.merge(training_SkySkopes_41_dustin);
+
+// Remove "Unimportant" from merged
+var merged_noUnimportant = merged.filter(ee.Filter.neq('MERGE_SRC', 'Unimportant'))
+                                 .filter(ee.Filter.neq('species', 'Unimportant'));
+
+
+
+// Define combined species-to-class dictionary
+var speciesToClass = {
+  "Bareground": 0,
+  "Grass": 0,
+  "Mesquite": 1,
+  "Creosote": 2,
+  "Acacia": 0,
+  "Rhus": 0,
+  "Riparian": 0
+};
+
+// Apply class mapping
+var merged_labeled = merged_noUnimportant.map(function(feature) {
+  var label = ee.Algorithms.If(
+    feature.propertyNames().contains('species'),
+    feature.get('species'),
+    feature.get('MERGE_SRC')
+  );
+  var classValue = ee.Dictionary(speciesToClassCombined).get(ee.String(label));
+  return ee.Algorithms.If(
+    classValue !== null,
+    feature.set('class', classValue),
+    null
+  );
+}).filter(ee.Filter.notNull(['class']));
+
+Map.addLayer(merged_labeled, {color: 'yellow'}, 'Merged Labeled Data', false);
+print('Class distribution (merged):', merged_labeled.aggregate_histogram('class'));
+
+
+// 6. Standardize training features
+var modifyFeature = function(feature) {
+  return ee.Feature(feature.geometry()).set({
+    'class': feature.get('class'),
+    'system:index': feature.id()
+  });
+};
+
+var trainingPointsWithClass = merged_labeled.map(modifyFeature);
+print('SkySkopes Final training FeatureCollection with numeric classes:', trainingPointsWithClass.limit(10));
+print('SkySkopes Training points count:', trainingPointsWithClass.size());
+
+// Count the number of training points per class
+var classCounts = trainingPointsWithClass.aggregate_histogram('class');
+print('SkySkopes Training point count per class:', classCounts);
+var classCounts = trainingPointsWithClass.aggregate_histogram('species');
+print('SkySkopes Training point count per species:', classCounts);
+
+
+print('SkySkopes raster bounds:', NAIP_SkySkopes_CHM_nofocal_1m.geometry());
+print('SkySkopes Training points bounds:', trainingPointsWithClass.geometry());
+
+
+// ---------------------- SkySkopes_CHM --------------------------
+// 1. Get band names
+var SkySkopes_bands = NAIP_SkySkopes_CHM_nofocal_1m.bandNames();
+
+// 2. Sample training data
+var SkySkopes_trainingSample = NAIP_SkySkopes_CHM_nofocal_1m.sampleRegions({
+  collection: trainingPointsWithClass,
+  properties: ['class'],
+  scale: 1,
+  geometries: true
+});
+
+// 3. Train classifier
+var SkySkopes_classifier = ee.Classifier.smileRandomForest(250).train({
+  features: SkySkopes_trainingSample,
+  classProperty: 'class',
+  inputProperties: SkySkopes_bands
+});
+
+// 4. Classify the SkySkopes image
+var SkySkopes_classified = NAIP_SkySkopes_CHM_nofocal_1m.classify(SkySkopes_classifier);
+
+// 5. Mask with NLCDmask
+var SkySkopes_classifiedMask = NLCDmask.map(function(image) {
+  return SkySkopes_classified.mask(image).clip(WGEW);  // Replace with your region if different
+});
+var SkySkopes_classifiedMask_median = SkySkopes_classifiedMask.median();
+
+// 6. Accuracy assessment
+var SkySkopes_validation = SkySkopes_trainingSample.randomColumn('random');
+var SkySkopes_trainSet = SkySkopes_validation.filter(ee.Filter.lt('random', 0.7));
+var SkySkopes_testSet = SkySkopes_validation.filter(ee.Filter.gte('random', 0.7));
+
+var SkySkopes_trainedClassifier = ee.Classifier.smileRandomForest(250).train({
+  features: SkySkopes_trainSet,
+  classProperty: 'class',
+  inputProperties: SkySkopes_bands
+});
+
+var SkySkopes_validated = SkySkopes_testSet.classify(SkySkopes_trainedClassifier);
+var SkySkopes_confusionMatrix = SkySkopes_validated.errorMatrix('class', 'classification');
+print('Confusion Matrix (SkySkopes  - CHM):', SkySkopes_confusionMatrix);
+add7030(SkySkopes_confusionMatrix, 'SkySkopes CHM + NAIP', 3);   // -> accuracy table
+print('Overall Accuracy (SkySkopes  - CHM):', SkySkopes_confusionMatrix.accuracy());
+
+// Print user's accuracy (precision)
+//print('User\'s Accuracy (SkySkopes  - CHM):', SkySkopes_confusionMatrix.consumersAccuracy());
+
+// Print producer's accuracy (recall)
+//print('Producer\'s Accuracy (SkySkopes  - CHM):', SkySkopes_confusionMatrix.producersAccuracy());
+// 7. Apply CHM mask if available
+var SkySkopes_classified_masked = SkySkopes_classifiedMask_median.updateMask(chmMask_SkySkopes);  // Optional mask
+print(SkySkopes_classified,'SkySkopes _classified')
+print(SkySkopes_classified_masked,'SkySkopes _classified_masked')
+Map.addLayer(SkySkopes_classified_masked, 
+  {min: 0, max: 2, palette: ['white','blue','green']}, 
+  'SkySkopes  masked classification - 3 classes', false);
+
+
+
+
+
+
+
+//UAV majority filter
+// 5.5. Apply majority filter (3x3 kernel)
+var majorityFiltered = SkySkopes_classified_masked.focal_mode({
+  radius: 0.5,  // pixel radius; 1 = 3x3 window
+  units: 'pixels',
+  iterations: 1
+});
+
+
+
+Map.addLayer(majorityFiltered,   
+  {min: 1, max: 3, palette: ['white','blue','green']}, 
+  'SkySkopes Majority Filtered Classification -3 classes', false);
+
+
+// Export the masked classification image to Google Drive
+Export.image.toDrive({
+  image: SkySkopes_classified_masked.byte(),
+  description: 'SkySkopes_Classification_3classes',
+  folder: 'EarthEngineExports',  // Optional: specify your Drive folder
+  fileNamePrefix: 'SkySkopes_Classification_3classes',
+  region: SkySkopes_classified_masked.clip(figure3_boundary),  // or define a specific geometry
+  scale: 1,  // Adjust scale to your image resolution (e.g., 1 for UAV imagery)
+  crs: 'EPSG:32612',  // Coordinate reference system, change if needed
+  maxPixels: 10000000000000,
+  fileFormat: 'GeoTIFF'  
+});
+
+
+
+// Show band importance for ONAQ
+var SkySkopes_classifier_importance = ee.Dictionary(SkySkopes_classifier.explain().get('importance'));
+print('Band Importance (NAIP-SkySkopes ):', SkySkopes_classifier_importance);
+
+
+
+
+
+
+
+var k = 5;
+
+// Add fold assignment using random number
+var trainingWithFolds = SkySkopes_trainingSample.randomColumn('random')
+  .map(function(feature) {
+    var fold = ee.Number(feature.get('random')).multiply(k).floor();
+    return feature.set('fold', fold);
+  });
+
+
+
+
+
+// 5-fold CV using the shared runKfold() (same seed and class order for every model)
+var kfoldResults = runKfold(SkySkopes_trainingSample, 'class', SkySkopes_bands, 3, 5);
+
+print('SkySkopes 3 K-Fold Cross-Validation Results:', kfoldResults);
+addKfoldRows(kfoldResults, 'SkySkopes CHM + NAIP', 3);   // -> accuracy table
+
+// Extract average accuracy
+var avgAccuracy = ee.List(kfoldResults).map(function(d) {
+  return ee.Dictionary(d).get('accuracy');
+}).reduce(ee.Reducer.mean());
+
+print('SkySkopes 3 Average K-Fold Accuracy:', avgAccuracy);
+
+// Extract average kappa
+var avgKappa = ee.List(kfoldResults).map(function(d) {
+  return ee.Dictionary(d).get('kappa');
+}).reduce(ee.Reducer.mean());
+
+print('SkySkopes 3 Average K-Fold Kappa:', avgKappa);
+
+
+
+
+
+
+
+
+
+
+// Helper to convert nested producersAccuracy arrays to 1D lists per fold
+var perFoldPA = ee.List(kfoldResults).map(function(d) {
+  var paArray = ee.Array(ee.Dictionary(d).get('producersAccuracy')); // shape [6,1]
+  return paArray.transpose().toList().get(0);  // convert to 1D list of numbers
+});
+
+var perFoldUA = ee.List(kfoldResults).map(function(d) {
+  return ee.Dictionary(d).get('usersAccuracy');  // already List(6)
+});
+
+
+
+// Number of classes
+var numClasses = 3;
+
+// Transpose: gather lists of per-fold accuracies by class
+var paByClass = ee.List.sequence(0, numClasses - 1).map(function(classIndex) {
+  return perFoldPA.map(function(foldPA) {
+    return ee.List(foldPA).get(classIndex);
+  });
+});
+
+var uaByClass = ee.List.sequence(0, numClasses - 1).map(function(classIndex) {
+  return perFoldUA.map(function(foldUA) {
+    return ee.List(foldUA).get(classIndex);
+  });
+});
+
+
+// Calculate mean per class
+var meanPAperClass = paByClass.map(function(classList) {
+  return ee.List(classList).reduce(ee.Reducer.mean());
+});
+
+var meanUAperClass = uaByClass.map(function(classList) {
+  return ee.List(classList).reduce(ee.Reducer.mean());
+});
+
+print('Mean Producer’s Accuracy per class: SkySkopes 3', meanPAperClass);
+print('Mean User’s Accuracy per class: SkySkopes 3', meanUAperClass);
+
+
+
+// Define class labels explicitly (IMPORTANT)
+var classNames = [
+  'Unimportant',
+  'Mesquite',
+  'Creosote'
+  // update to match your classes
+];
+
+// Convert lists to arrays
+var accuracyArray = ee.Array([
+  meanPAperClass,
+  meanUAperClass
+]);
+
+// Create line chart
+var accuracyChart = ui.Chart.array.values({
+  array: accuracyArray,
+  axis: 1,
+  xLabels: classNames
+})
+.setChartType('LineChart')
+.setOptions({
+  title: 'Mean Producer’s vs User’s Accuracy per Class (SkySkopes 3)',
+  hAxis: {title: 'Class'},
+  vAxis: {
+    title: 'Accuracy',
+    minValue: 0,
+    maxValue: 1
+  },
+  lineWidth: 3,
+  pointSize: 6,
+  series: {
+    0: {labelInLegend: 'Producer’s Accuracy'},
+    1: {labelInLegend: 'User’s Accuracy'}
+  },
+  legend: {position: 'top'}
+});
+
+print(accuracyChart);
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+//3DEP classify based on 3 classes
+// Filter out Mesquite and Creosote from UAV_training_41
+// Merge with UAV_training_41_dustin
+
+// ---------------- 3DEP CHM mask: 0.7 - 3 m (2026-10-26) ----------------
+// Binary: 1 inside 0.7..3 m, 0 elsewhere; also masked wherever the 3DEP CHM has no data.
+// Applied to the 3DEP classification AND its majority-filtered version, so no pixel
+// below 0.7 m or above 3 m is kept. (Redefining it later in the upscaling section is harmless.)
+var CHM3DEP_MIN = 0.7;
+var CHM3DEP_MAX = 3;
+var CHM3DEP_MASK = mlra41Mosaic.gte(CHM3DEP_MIN).and(mlra41Mosaic.lte(CHM3DEP_MAX));
+
+function mask3DEP(img) {
+  return img.updateMask(CHM3DEP_MASK);
+}
+
+// ---------------- Panel-style display (same as the 3-panel view) ----------------
+// Mesquite (1) = pink, Creosote (2) = yellow, Other (0) = transparent.
+// Display only: the maps, exports and accuracies are unchanged.
+var CLASS_VIS = {min: 1, max: 2, palette: ['ff1493', 'ffff00']};
+function showClasses(img) {
+  var cls = img.select([0]);
+  return cls.updateMask(cls.neq(0));
+}
+// NAIP 2022-25 true colour underneath, same as the panels
+Map.addLayer(NAIP_21.select(['R', 'G', 'B']).mosaic(), {min: 0, max: 255},
+             'NAIP true colour 2022-25', true);
+
+var merged = training_3DEP.
+merge(training_SkySkopes_41_dustin).
+merge(training_SkySkopes_41).
+merge(training_UAV_41_dustin).
+merge(training_UAV_41);
+
+print(merged, "merged")
+
+
+// Remove Unimportant
+var merged_noUnimportant = merged
+  .filter(ee.Filter.neq('MERGE_SRC', 'Unimportant'))
+  .filter(ee.Filter.neq('species', 'Unimportant'));
+
+print('Cleaned + filtered training data:', merged_noUnimportant.limit(20));
+
+
+
+// Define combined species-to-class dictionary
+var speciesToClassCombined = {
+  "Bareground": 0,
+  "Grass": 0,
+  "Mesquite": 1,
+  "Creosote": 2,
+  "Acacia": 0,
+  "Rhus": 0,
+  "Riparian": 0,
+  "Juniper":0
+};
+
+// Apply class mapping
+var merged_labeled = merged_noUnimportant.map(function(feature) {
+  var label = ee.Algorithms.If(
+    feature.propertyNames().contains('species'),
+    feature.get('species'),
+    feature.get('MERGE_SRC')
+  );
+  var classValue = ee.Dictionary(speciesToClassCombined).get(ee.String(label));
+  return ee.Algorithms.If(
+    classValue !== null,
+    feature.set('class', classValue),
+    null
+  );
+}).filter(ee.Filter.notNull(['class']));
+
+Map.addLayer(merged_labeled, {color: 'yellow'}, 'Merged Labeled Data', false);
+print('Class distribution (merged):', merged_labeled.aggregate_histogram('class'));
+
+
+// 6. Standardize training features
+var modifyFeature = function(feature) {
+  return ee.Feature(feature.geometry()).set({
+    'class': feature.get('class'),
+    'system:index': feature.id()
+  });
+};
+
+var trainingPointsWithClass = merged_labeled.map(modifyFeature);
+// Optional hold-out of the five validation areas (see SETTINGS)
+if (HOLD_OUT_VALIDATION_AREAS) {
+  var validationUnion = ee.FeatureCollection([validation1, validation2, validation3, validation4, validation5]
+    .map(function(g) { return ee.Feature(ee.FeatureCollection(g).geometry()); })).geometry();
+  trainingPointsWithClass = trainingPointsWithClass.filter(ee.Filter.bounds(validationUnion).not());
+}
+print('3DEP Final training FeatureCollection with numeric classes:', trainingPointsWithClass.limit(10));
+print('3DEP Training points count:', trainingPointsWithClass.size());
+
+// Count the number of training points per class
+var classCounts = trainingPointsWithClass.aggregate_histogram('class');
+print('3DEP Training point count per class:', classCounts);
+var classCounts = trainingPointsWithClass.aggregate_histogram('species');
+print('3DEP Training point count per species:', classCounts);
+
+
+print('3DEP raster bounds:', NAIP_3DEP_CHM_nofocal_1m.geometry());
+print('3DEP Training points bounds:', trainingPointsWithClass.geometry());
+
+
+// ---------------------- threeDEP_CHM --------------------------
+// 1. Get band names
+var threeDEP_bands = NAIP_3DEP_CHM_nofocal_1m.bandNames();
+
+// 2. Sample training data
+var threeDEP_trainingSample = NAIP_3DEP_CHM_nofocal_1m.sampleRegions({
+  collection: trainingPointsWithClass,
+  properties: ['class'],
+  scale: 1,
+  geometries: true
+});
+
+// 3. Train classifier
+var threeDEP_classifier = ee.Classifier.smileRandomForest(250).train({
+  features: threeDEP_trainingSample,
+  classProperty: 'class',
+  inputProperties: threeDEP_bands
+});
+
+// 4. Classify the 3DEP image
+var threeDEP_classified = NAIP_3DEP_CHM_nofocal_1m.classify(threeDEP_classifier);
+
+// 5. Mask with NLCDmask
+var threeDEP_classifiedMask = NLCDmask.map(function(image) {
+  return threeDEP_classified.mask(image).clip(WGEW);  // Replace with your region if different
+});
+var threeDEP_classifiedMask_median = threeDEP_classifiedMask.median();
+
+// 6. Accuracy assessment
+var threeDEP_validation = threeDEP_trainingSample.randomColumn('random');
+var threeDEP_trainSet = threeDEP_validation.filter(ee.Filter.lt('random', 0.7));
+var threeDEP_testSet = threeDEP_validation.filter(ee.Filter.gte('random', 0.7));
+
+var threeDEP_trainedClassifier = ee.Classifier.smileRandomForest(250).train({
+  features: threeDEP_trainSet,
+  classProperty: 'class',
+  inputProperties: threeDEP_bands
+});
+
+var threeDEP_validated = threeDEP_testSet.classify(threeDEP_trainedClassifier);
+var threeDEP_confusionMatrix = threeDEP_validated.errorMatrix('class', 'classification');
+print('Confusion Matrix (3DEP  - CHM):', threeDEP_confusionMatrix);
+add7030(threeDEP_confusionMatrix, '3DEP CHM + NAIP', 3);   // -> accuracy table
+print('Overall Accuracy (3DEP  - CHM):', threeDEP_confusionMatrix.accuracy());
+
+// Print user's accuracy (precision)
+//print('User\'s Accuracy (3DEP  - CHM):', threeDEP_confusionMatrix.consumersAccuracy());
+
+// Print producer's accuracy (recall)
+//print('Producer\'s Accuracy (3DEP  - CHM):', threeDEP_confusionMatrix.producersAccuracy());
+
+// 7. Apply 3DEP CHM mask (0.7 - 3 m)
+var threeDEP_classified_masked = mask3DEP(threeDEP_classifiedMask_median);
+print(threeDEP_classified,'3DEP _classified')
+print(threeDEP_classified_masked,'3DEP _classified_masked')
+Map.addLayer(showClasses(threeDEP_classified_masked), CLASS_VIS,
+  '3DEP  masked classification - 3 classes', false);
+
+
+// 5.5. Majority filter (3x3 kernel), then re-apply the 3DEP CHM mask.
+// focal_mode alone would fill masked pixels next to classified ones; re-masking
+// keeps the filtered map inside 0.7 - 3 m exactly like the unfiltered map.
+var majorityFiltered = mask3DEP(threeDEP_classified_masked.focal_mode({
+  radius: 1,       // 1 pixel = 3x3 window
+  kernelType: 'square',
+  units: 'pixels',
+  iterations: 1
+}));
+
+
+
+
+Map.addLayer(showClasses(majorityFiltered), CLASS_VIS,
+  '3DEP Majority Filtered Classification -3 classes', true);
+
+
+// Export the masked + majority-filtered classification image to Google Drive
+Export.image.toDrive({
+  image: majorityFiltered.byte().clip(WGEW),
+  description: '3DEP_Classification_3classes_MF',
+  folder: 'EarthEngineExports',  // Optional: specify your Drive folder
+  fileNamePrefix: '3DEP_Classification_3classes',
+  region: WGEW,  // or define a specific geometry
+  scale: 1,  // Adjust scale to your image resolution (e.g., 1 for UAV imagery)
+  crs: 'EPSG:32612',  // Coordinate reference system, change if needed
+  maxPixels: 10000000000000,
+  fileFormat: 'GeoTIFF'  
+});
+
+
+
+// Show band importance for ONAQ
+var threeDEP_classifier_importance = ee.Dictionary(threeDEP_classifier.explain().get('importance'));
+print('Band Importance (NAIP-3DEP ):', threeDEP_classifier_importance);
+
+
+
+
+
+
+
+var k = 5;
+
+// Add fold assignment using random number
+var trainingWithFolds = threeDEP_trainingSample.randomColumn('random')
+  .map(function(feature) {
+    var fold = ee.Number(feature.get('random')).multiply(k).floor();
+    return feature.set('fold', fold);
+  });
+
+
+
+
+
+// 5-fold CV using the shared runKfold() (same seed and class order for every model)
+var kfoldResults = runKfold(threeDEP_trainingSample, 'class', threeDEP_bands, 3, 5);
+
+print('3DEP 3 K-Fold Cross-Validation Results:', kfoldResults);
+addKfoldRows(kfoldResults, '3DEP CHM + NAIP', 3);   // -> accuracy table
+
+// Extract average accuracy
+var avgAccuracy = ee.List(kfoldResults).map(function(d) {
+  return ee.Dictionary(d).get('accuracy');
+}).reduce(ee.Reducer.mean());
+
+print('3DEP 3 Average K-Fold Accuracy:', avgAccuracy);
+
+// Extract average kappa
+var avgKappa = ee.List(kfoldResults).map(function(d) {
+  return ee.Dictionary(d).get('kappa');
+}).reduce(ee.Reducer.mean());
+
+print('3DEP 3 Average K-Fold Kappa:', avgKappa);
+
+
+
+
+
+
+
+
+
+
+// Helper to convert nested producersAccuracy arrays to 1D lists per fold
+var perFoldPA = ee.List(kfoldResults).map(function(d) {
+  var paArray = ee.Array(ee.Dictionary(d).get('producersAccuracy')); // shape [6,1]
+  return paArray.transpose().toList().get(0);  // convert to 1D list of numbers
+});
+
+var perFoldUA = ee.List(kfoldResults).map(function(d) {
+  return ee.Dictionary(d).get('usersAccuracy');  // already List(6)
+});
+
+
+
+// Number of classes
+var numClasses = 3;
+
+// Transpose: gather lists of per-fold accuracies by class
+var paByClass = ee.List.sequence(0, numClasses - 1).map(function(classIndex) {
+  return perFoldPA.map(function(foldPA) {
+    return ee.List(foldPA).get(classIndex);
+  });
+});
+
+var uaByClass = ee.List.sequence(0, numClasses - 1).map(function(classIndex) {
+  return perFoldUA.map(function(foldUA) {
+    return ee.List(foldUA).get(classIndex);
+  });
+});
+
+
+// Calculate mean per class
+var meanPAperClass = paByClass.map(function(classList) {
+  return ee.List(classList).reduce(ee.Reducer.mean());
+});
+
+var meanUAperClass = uaByClass.map(function(classList) {
+  return ee.List(classList).reduce(ee.Reducer.mean());
+});
+
+print('Mean Producer’s Accuracy per class: 3DEP 3', meanPAperClass);
+print('Mean User’s Accuracy per class: 3DEP 3', meanUAperClass);
+
+
+
+
+
+/*
+
+
+
+
+// ======================================================================
+// UPSCALING + INDEPENDENT VALIDATION  (revised 2026-10-26)
+// Changes vs. previous version:
+//  (1) The label sampled from the high-resolution map is copied to a
+//      'label' property before training. Previously the internal test used
+//      errorMatrix('classification','classification'); classify() overwrites
+//      'classification' with the prediction, so that matrix compared the
+//      prediction with itself and always looked near-perfect.
+//  (2) The UAV- and SkySkopes-trained upscaled maps are kept as separate
+//      variables (UAV_upscaled, SkySkopes_upscaled) so BOTH can be validated.
+//  (3) Reference points inside the drone footprint (WGEW_drone) are excluded
+//      from the independent assessment, because those points trained the
+//      UAV/SkySkopes maps that supplied the upscaling labels.
+//  (4) Accuracy is reported for all independent points and for each of the
+//      five validation areas, for every map, and exported as one CSV table.
+//  (5) 2026-10-24: optional majority (modal) filter on each upscaled map.
+//      The filtered maps are validated alongside the unfiltered ones, so the
+//      accuracy table shows whether the filter helps.
+//  (6) 2026-10-26: EVERYTHING in this section is restricted to pixels where the
+//      3DEP CHM is between 0.7 and 3 m (inclusive): the upscaling labels, the
+//      upscaled maps, their majority-filtered versions, and the 3DEP-only map
+//      used in the validation. Uses a binary mask (CHM3DEP_MASK), so no pixel
+//      below 0.7 m or above 3 m is kept anywhere.
+//  (7) 2026-10-26: map layers drawn in the same style as the 3-panel view
+//      (Mesquite pink, Creosote yellow, Other transparent over NAIP 2022-25).
+// ======================================================================
+
+// ---------------- 3DEP CHM mask: 0.7 - 3 m ----------------
+var CHM3DEP_MIN = 0.7;
+var CHM3DEP_MAX = 3;
+// Binary: 1 inside 0.7..3 m, 0 elsewhere; also masked wherever the 3DEP CHM has no data
+var CHM3DEP_MASK = mlra41Mosaic.gte(CHM3DEP_MIN).and(mlra41Mosaic.lte(CHM3DEP_MAX));
+
+// Apply the 3DEP mask to any classification image
+function mask3DEP(img) {
+  return img.updateMask(CHM3DEP_MASK);
+}
+
+// ---------------- Majority filter settings ----------------
+var APPLY_MAJORITY_FILTER = true;  // false = skip the filtered maps entirely
+var MAJORITY_RADIUS_PX    = 1;     // 1 = 3 x 3 window, 2 = 5 x 5 window (1 m pixels)
+
+// Majority (modal) filter: each pixel takes the most common class in its window.
+// Masked pixels (outside the 3DEP CHM mask) do not vote, and the 3DEP mask is
+// re-applied afterwards so the filter never fills pixels below 0.7 m or above 3 m.
+function majorityFilter(img) {
+  return mask3DEP(
+    img.focalMode({radius: MAJORITY_RADIUS_PX, kernelType: 'square', units: 'pixels'})
+  ).rename('classification').toInt();
+}
+var MF_TAG = ' + majority ' + (2 * MAJORITY_RADIUS_PX + 1) + 'x' + (2 * MAJORITY_RADIUS_PX + 1);
+
+// Footprint the upscaling labels were sampled from
+var footprintGeom = ee.FeatureCollection(WGEW_drone).geometry();
+
+// Shared function: upscale a high-resolution 3-class map to the 3DEP + NAIP stack
+function upscaleFrom(sourceMap, name) {
+  // Labels are only taken where the 3DEP CHM is 0.7 - 3 m
+  var classImage = mask3DEP(sourceMap.select('classification').toInt());
+
+  if (UPSCALE_PURE_PIXELS) {
+    // number of different classes among woody neighbours within 3 x 3 m
+    var nClassesNear = classImage.reduceNeighborhood({
+      reducer: ee.Reducer.countDistinctNonNull(),
+      kernel: ee.Kernel.square({radius: 1.5, units: 'meters'})
+    });
+    classImage = classImage.updateMask(nClassesNear.eq(1));
+  }
+  print(name + ' label pixels available per class (3DEP CHM 0.7-3 m):',
+        classImage.reduceRegion({reducer: ee.Reducer.frequencyHistogram(), geometry: footprintGeom,
+                                 scale: 1, maxPixels: 1e10}));
+  var inputStack = NAIP_3DEP_CHM_nofocal_1m.addBands(classImage).clip(WGEW_drone);
+
+  // Stratified sample of labels from the high-resolution map
+  var samples = inputStack.stratifiedSample({
+    numPoints: 300,
+    classBand: 'classification',
+    classValues: [0, 1, 2],
+    classPoints: [5000, 5000, 5000],
+    scale: 1,
+    seed: 42,
+    geometries: true
+  }).map(function(f) {
+    return f.set('label', f.get('classification'));   // (1) keep the label separate
+  });
+  print(name + ' training sample size by class:', samples.aggregate_histogram('label'));
+
+  // 70/30 split
+  var withRandom = samples.randomColumn('random', 42);
+  var trainSet = withRandom.filter(ee.Filter.lt('random', 0.7));
+  var testSet  = withRandom.filter(ee.Filter.gte('random', 0.7));
+
+  var classifier = ee.Classifier.smileRandomForest(250).train({
+    features: trainSet,
+    classProperty: 'label',
+    inputProperties: NAIP_3DEP_CHM_nofocal_1m.bandNames()
+  });
+
+  // Classify full stack and keep only 3DEP CHM 0.7 - 3 m
+  var classified = mask3DEP(NAIP_3DEP_CHM_nofocal_1m.classify(classifier));
+
+  // Internal check: agreement with the SOURCE MAP labels (not ground truth)
+  var internalCM = testSet.classify(classifier).errorMatrix('label', 'classification', [0, 1, 2]);
+  print(name + ' internal agreement with source-map labels (OA):', internalCM.accuracy());
+  print(name + ' internal agreement matrix:', internalCM);
+  add7030(internalCM, name + '-trained upscaled', 3, 'agreement with source-map labels, not ground truth');
+
+  // 5-fold cross-validation of the upscaled model (on the source-map label samples)
+  var upKfold = runKfold(samples, 'label', NAIP_3DEP_CHM_nofocal_1m.bandNames(), 3, 5);
+  print(name + ' upscaled 5-fold CV results:', upKfold);
+  print(name + ' upscaled 5-fold mean OA:', ee.List(upKfold).map(function(d) {
+    return ee.Dictionary(d).get('accuracy'); }).reduce(ee.Reducer.mean()));
+  print(name + ' upscaled 5-fold mean kappa:', ee.List(upKfold).map(function(d) {
+    return ee.Dictionary(d).get('kappa'); }).reduce(ee.Reducer.mean()));
+  addKfoldRows(upKfold, name + '-trained upscaled', 3, 'agreement with source-map labels, not ground truth');
+
+  // Panel style; off by default so only one classification is visible at a time
+  Map.addLayer(showClasses(classified), CLASS_VIS,
+               name + ' Upscaled Final Classification 3 classes', false);
+
+  Export.image.toDrive({
+    image: classified.toInt(),
+    description: name + '_Upscaled_RF_Classification_3Class',
+    folder: 'GEE_Exports',
+    fileNamePrefix: name + '_RF_3Class',
+    region: WGEW,
+    scale: 1,
+    crs: 'EPSG:32612',
+    maxPixels: 1e13
+  });
+  return classified;
+}
+
+var UAV_upscaled       = upscaleFrom(UAV_classified_masked, 'UAV');
+var SkySkopes_upscaled = upscaleFrom(SkySkopes_classified_masked, 'SkySkopes');
+var classified = SkySkopes_upscaled;   // kept so any later code that used 'classified' still works
+
+// ---------------- Majority-filtered versions of the upscaled maps ----------------
+// The internal 70/30 and 5-fold checks above test the classifier on sample points,
+// so the filter does not change them; it only affects the independent validation below.
+var UAV_upscaled_MF       = majorityFilter(UAV_upscaled);
+var SkySkopes_upscaled_MF = majorityFilter(SkySkopes_upscaled);
+
+if (APPLY_MAJORITY_FILTER) {
+  [
+    {img: UAV_upscaled_MF,       name: 'UAV'},
+    {img: SkySkopes_upscaled_MF, name: 'SkySkopes'}
+  ].forEach(function(m) {
+    Map.addLayer(showClasses(m.img), CLASS_VIS,
+                 m.name + ' Upscaled 3 classes' + MF_TAG, false);
+    Export.image.toDrive({
+      image: m.img,
+      description: m.name + '_Upscaled_RF_Classification_3Class_MF' + (2 * MAJORITY_RADIUS_PX + 1),
+      folder: 'GEE_Exports',
+      fileNamePrefix: m.name + '_RF_3Class_MF' + (2 * MAJORITY_RADIUS_PX + 1),
+      region: WGEW,
+      scale: 1,
+      crs: 'EPSG:32612',
+      maxPixels: 1e13
+    });
+  });
+}
+
+// Upscaled maps to validate: unfiltered always, filtered when switched on
+var upscaledMaps = [
+  {img: UAV_upscaled,       name: 'UAV-trained upscaled'},
+  {img: SkySkopes_upscaled, name: 'SkySkopes-trained upscaled'}
+];
+if (APPLY_MAJORITY_FILTER) {
+  upscaledMaps.push({img: UAV_upscaled_MF,       name: 'UAV-trained upscaled' + MF_TAG});
+  upscaledMaps.push({img: SkySkopes_upscaled_MF, name: 'SkySkopes-trained upscaled' + MF_TAG});
+}
+
+
+// ---------------- Independent reference points ----------------
+// merged_labeled = hand-digitized 3DEP + SkySkopes + UAV points (3 classes)
+// Points where the 3DEP CHM is outside 0.7 - 3 m fall on masked pixels, so
+// sampleRegions drops them; n_points in the table counts only points inside the mask.
+var refInside  = merged_labeled.filterBounds(footprintGeom);
+var refPoints  = merged_labeled.filter(ee.Filter.bounds(footprintGeom).not());
+print('Reference points inside drone footprint (excluded):', refInside.size());
+print('Independent reference points used:', refPoints.size());
+print('Independent reference points per class:', refPoints.aggregate_histogram('class'));
+
+// ---------------- 5-fold validation on the provided training points ----------------
+// Uses the hand-digitized training points (3DEP + SkySkopes + UAV sets) OUTSIDE the
+// drone footprint, split at random into 5 folds. Each upscaled map is checked against
+// each fold separately; the table gets one row per fold plus the mean, so you can
+// report mean accuracy and its spread. The upscaled models never see these points.
+function pointKfold(img, points, k) {
+  var withFold = points.randomColumn('val_random', 42).map(function(f) {
+    return f.set('fold', ee.Number(f.get('val_random')).multiply(k).floor());
+  });
+  var sampled = mask3DEP(img).sampleRegions({collection: withFold, properties: ['class', 'fold'], scale: 1});
+  return ee.List.sequence(0, k - 1).map(function(f) {
+    var cm = sampled.filter(ee.Filter.eq('fold', f))
+                    .errorMatrix('class', 'classification', [0, 1, 2]);
+    return ee.Dictionary({fold: f, accuracy: cm.accuracy(), kappa: cm.kappa(), matrix: cm});
+  });
+}
+var indepPointsWGEW = refPoints.filterBounds(WGEW);
+upscaledMaps.forEach(function(m) {
+  var kf = pointKfold(m.img, indepPointsWGEW, 5);
+  print(m.name + ' 5-fold validation on independent training points:', kf);
+  print(m.name + ' 5-fold mean OA (independent):', ee.List(kf).map(function(d) {
+    return ee.Dictionary(d).get('accuracy'); }).reduce(ee.Reducer.mean()));
+  print(m.name + ' 5-fold mean kappa (independent):', ee.List(kf).map(function(d) {
+    return ee.Dictionary(d).get('kappa'); }).reduce(ee.Reducer.mean()));
+  addKfoldRows(kf, m.name, 3, 'independent: provided training points outside drone footprint (3DEP CHM 0.7-3 m)',
+               '5-fold validation (independent points)');
+});
+
+var validationAreas = {
+  'validation1': validation1,
+  'validation2': validation2,
+  'validation3': validation3,
+  'validation4': validation4,
+  'validation5': validation5
+};
+
+// Print the size of each validation area (km2) for the Methods
+Object.keys(validationAreas).forEach(function(k) {
+  print(k + ' area (km2):', ee.FeatureCollection(validationAreas[k]).geometry().area(1).divide(1e6));
+});
+
+// Accuracy for one map against one set of points (map is re-masked to 3DEP CHM 0.7 - 3 m)
+function assessMap(img, mapName, points, areaName, note) {
+  var smp = mask3DEP(img).sampleRegions({collection: points, properties: ['class'], scale: 1});
+  var cm = smp.errorMatrix('class', 'classification', [0, 1, 2]);   // rows = reference, cols = map
+  return cmFeature(mapName, 3, 'independent reference points', '', cm)
+           .set({validation_area: areaName, note: note, n_points: smp.size()});
+}
+
+// NOTE: the 3DEP-only map was trained on merged_labeled, so its numbers below are
+// training-point accuracies, not independent. Set HOLD_OUT_VALIDATION_AREAS = true
+// in the 3DEP section to make them independent (this changes the 3DEP model).
+var mapsToAssess = upscaledMaps.map(function(m) {
+  return {img: m.img, name: m.name, note: 'independent'};
+}).concat([
+  {img: mask3DEP(threeDEP_classified_masked), name: '3DEP-only',
+   note: HOLD_OUT_VALIDATION_AREAS ? 'independent (validation areas held out)' : 'NOT independent (training points)'}
+]);
+
+var rows = [];
+mapsToAssess.forEach(function(m) {
+  rows.push(assessMap(m.img, m.name, refPoints.filterBounds(WGEW), 'all independent points', m.note));
+  Object.keys(validationAreas).forEach(function(k) {
+    rows.push(assessMap(m.img, m.name, refPoints.filterBounds(validationAreas[k]), k, m.note));
+  });
+});
+var accuracyTable = ee.FeatureCollection(rows);
+
+print('Independent accuracy by map and validation area:', accuracyTable);
+
+accuracyTable.evaluate(function(fc) {
+  fc.features.forEach(function(f) {
+    var p = f.properties;
+    print(p.model + ' | ' + p.validation_area + ' | N=' + p.n_points +
+          ' | OA=' + (p.overall_accuracy || 0).toFixed(3) +
+          ' | kappa=' + (p.kappa || 0).toFixed(3) + ' | ' + p.note);
+  });
+});
+
+Export.table.toDrive({
+  collection: accuracyTable,
+  description: 'Upscaled_accuracy_by_validation_area',
+  folder: 'GEE_Exports',
+  fileFormat: 'CSV',
+  selectors: ACC_COLUMNS
+});
+ACCURACY_ROWS.push(accuracyTable);
+
+
+// ======================================================================
+// EXPORT ALL ACCURACIES (every model, every method) AS ONE TABLE
+// Keep this block at the very END of the script so all models are included.
+// ======================================================================
+var ALL_ACCURACIES = ee.FeatureCollection(ACCURACY_ROWS).flatten();
+print('All accuracies (first 50 rows):', ALL_ACCURACIES.limit(50));
+Export.table.toDrive({
+  collection: ALL_ACCURACIES,
+  description: 'All_model_accuracies',
+  folder: 'GEE_Exports',
+  fileFormat: 'CSV',
+  selectors: ACC_COLUMNS
+});
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+*/
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+// ======================================================================
+// 4-PANEL COMPARISON (2026-10-26), one horizontal row (a) (b) (c) (d).
+// Panels (a)-(c) clipped to figure8, panel (d) = whole-WGEW overview.
+//   (a) UAV-trained upscaled   (b) SkySkopes-trained upscaled   (c) 3DEP-only
+//       -> majority 3x3, 3DEP CHM 0.7-3 m, clipped (with NAIP) to figure8
+//   (d) WGEW overview of one classification (choose with OVERVIEW_SOURCE),
+//       same mask and filter, with the figure8 area outlined in red and the
+//       WGEW_drone boundary (drone footprint) outlined in light blue
+// No legend and no scale bar (add them in the figure layout).
+// Paste this block at the VERY END of the script (replaces the 3-panel block).
+// ======================================================================
+
+var SHOW_PANELS    = true;   // false = keep the normal single Map view
+var SHOW_NAIP_BASE = true;   // NAIP true colour under the classes in (a)-(c)
+// Panels are laid out in one row: (a) (b) (c) (d).
+// true  = all 4 panels pan/zoom together (d then shows the same place as (a)-(c))
+// false = (a)-(c) move together, (d) keeps its own whole-WGEW view
+var LINK_ALL_PANELS = false;
+
+// Which map to show for the whole of WGEW in panel (d): 'UAV', 'SkySkopes' or '3DEP'
+var OVERVIEW_SOURCE = '3DEP';
+
+
+// Panel area for (a)-(c) = figure8
+var PANEL_GEOM   = ee.FeatureCollection(validation2).geometry();
+var PANEL_CENTER = PANEL_GEOM.centroid(1);
+function clipPanel(img) { return img.clip(PANEL_GEOM); }
+
+// WGEW area for (d)
+var WGEW_GEOM = ee.FeatureCollection(validation2).geometry();
+
+// Bounding rectangles in UTM 12N (used for the PNG links)
+var FIG_REGION  = PANEL_GEOM.transform('EPSG:32612', 0.01).bounds(0.01, 'EPSG:32612');
+var WGEW_REGION = WGEW_GEOM.transform('EPSG:32612', 1).bounds(1, 'EPSG:32612');
+
+// NAIP only over the panel area (much faster than mosaicking the whole collection)
+var naipPanel = clipPanel(NAIP_21.filterBounds(PANEL_GEOM).select(['R', 'G', 'B']).mosaic());
+
+// 3DEP-only map filtered the same way as the upscaled maps
+var threeDEP_MF_panel = majorityFilter(threeDEP_classified_masked);
+
+// Other (0) = transparent, Mesquite (1) = pink, Creosote (2) = yellow
+var classVis = {min: 1, max: 2, palette: ['ff1493', 'ffff00']};
+function hideOther(img) { return img.updateMask(img.neq(0)); }
+
+var panelLayers = [
+  {img: UAV_upscaled_MF,       title: '(a) UAV-trained upscaled' + MF_TAG},
+  {img: SkySkopes_upscaled_MF, title: '(b) SkySkopes-trained upscaled' + MF_TAG},
+  {img: threeDEP_MF_panel,     title: '(c) 3DEP-only' + MF_TAG}
+];
+
+var overviewMaps = {
+  'UAV':       {img: UAV_upscaled_MF,       name: 'UAV-trained upscaled'},
+  'SkySkopes': {img: SkySkopes_upscaled_MF, name: 'SkySkopes-trained upscaled'},
+  '3DEP':      {img: threeDEP_MF_panel,     name: '3DEP-only'}
+};
+var overview = overviewMaps[OVERVIEW_SOURCE];
+var overviewTitle = '(d) WGEW - ' + overview.name + MF_TAG;
+var overviewImg = hideOther(overview.img.select([0])).clip(WGEW_GEOM);
+
+// Outlines
+var wgewOutline    = ee.Image().byte().paint(WGEW_GEOM, 0, 2);
+var figure8Outline = ee.Image().byte().paint(PANEL_GEOM, 0, 3);
+// Drone footprint (where the UAV / SkySkopes upscaling labels came from), shown in (d)
+var DRONE_GEOM    = ee.FeatureCollection(WGEW_drone).geometry();
+var DRONE_COLOR   = '00bfff';   // light blue
+var droneOutline  = ee.Image().byte().paint(DRONE_GEOM, 0, 3);
+
+
+
+
+// ======================= CODE EDITOR PANELS =======================
+if (SHOW_PANELS) {
+  var makeMap = function(title) {
+    var m = ui.Map();
+    m.style().set('stretch', 'both');
+    m.setControlVisibility({
+      layerList: true, zoomControl: true, scaleControl: true,
+      mapTypeControl: false, fullscreenControl: false, drawingToolsControl: false
+    });
+    m.add(ui.Label(title, {position: 'top-center', fontWeight: 'bold', fontSize: '15px'}));
+    return m;
+  };
+
+  // (a)-(c): figure8
+  var panelMaps = panelLayers.map(function(p) {
+    var m = makeMap(p.title);
+    if (SHOW_NAIP_BASE) {
+      m.addLayer(naipPanel, {min: 0, max: 255}, 'NAIP true colour (figure8)');
+    }
+    m.addLayer(clipPanel(hideOther(p.img)), classVis, p.title);
+    m.addLayer(ee.Image().paint(PANEL_GEOM, 0, 2), {palette: ['000000']}, 'figure8 outline');
+    return m;
+  });
+
+  // (d): whole WGEW
+  var overviewMap = makeMap(overviewTitle);
+  overviewMap.setOptions('SATELLITE');
+  overviewMap.addLayer(overviewImg, classVis, overviewTitle);
+  overviewMap.addLayer(wgewOutline, {palette: ['000000']}, 'WGEW boundary');
+  overviewMap.addLayer(droneOutline, {palette: [DRONE_COLOR]}, 'WGEW_drone boundary (drone footprint)');
+  overviewMap.addLayer(figure8Outline, {palette: ['ff0000']}, 'figure8 area (panels a-c)');
+
+
+
+  panelMaps[0].centerObject(PANEL_GEOM);   // fits (a)-(c) to figure8
+  overviewMap.centerObject(WGEW_GEOM);     // fits (d) to WGEW
+
+  if (LINK_ALL_PANELS) {
+    ui.Map.Linker(panelMaps.concat([overviewMap]));   // all 4 move together
+  } else {
+    ui.Map.Linker(panelMaps);                         // (a)-(c) together, (d) independent
+  }
+
+  // One row, left to right: (a) (b) (c) (d)
+  ui.root.widgets().reset([
+    ui.Panel([panelMaps[0], panelMaps[1], panelMaps[2], overviewMap],
+             ui.Panel.Layout.Flow('horizontal'), {stretch: 'both'})
+  ]);
+}
+
+
+// ======================================================================
+// FIGURE AS A LINK (2026-10-26)
+// Clickable PNG links in the Console:
+//   - (a) | (b) | (c) side by side, clipped to figure8
+//   - (d) WGEW overview with the figure8 box in red and WGEW_drone in light blue
+//   - one link per panel (a)-(c)
+// (d) covers a different extent, so Earth Engine cannot put it in the same
+// strip; place it next to the strip in PowerPoint / Illustrator.
+// Links expire after a while; re-run to refresh.
+// ======================================================================
+var MAKE_FIGURE_LINKS = true;
+var FIG_PX      = 1500;   // pixels along the longer side of each figure8 panel
+var OVERVIEW_PX = 2000;   // pixels along the longer side of the WGEW panel
+var NAIP_VIS    = {bands: ['R', 'G', 'B'], min: 0, max: 220};   // lower max = brighter
+
+// WGEW overview resolution. At whole-watershed size each output pixel covers many
+// 1 m pixels, so shrubs are summarised as the most common class per cell
+// (from the true 1 m, majority-filtered map). Smaller = more detail but slower;
+// if the link fails with "computation timed out", increase this (e.g. 20 or 30).
+var OVERVIEW_CELL_M = 10;
+
+if (MAKE_FIGURE_LINKS) {
+  var figNaip = naipPanel.visualize(NAIP_VIS);
+  var figPanel = function(img) {
+    var cls = img.select([0]);
+    return figNaip.blend(cls.updateMask(cls.neq(0)).visualize(classVis)).clip(PANEL_GEOM);
+  };
+
+  var figPanels = [
+    {img: figPanel(UAV_upscaled_MF),       name: '(a) UAV-trained upscaled'},
+    {img: figPanel(SkySkopes_upscaled_MF), name: '(b) SkySkopes-trained upscaled'},
+    {img: figPanel(threeDEP_MF_panel),     name: '(c) 3DEP-only'}
+  ];
+
+  // (d): dominant class per OVERVIEW_CELL_M cell, computed from the 1 m map.
+  // Only Mesquite / Creosote pixels vote (Other and masked pixels are ignored),
+  // so a cell is coloured when it holds any classified shrub.
+  var overviewCells = overview.img.select([0])
+    .updateMask(overview.img.select([0]).neq(0))
+    .reproject({crs: 'EPSG:32612', scale: 1})
+    .reduceResolution({reducer: ee.Reducer.mode(), maxPixels: 1024})
+    .reproject({crs: 'EPSG:32612', scale: OVERVIEW_CELL_M})
+    .clip(WGEW_GEOM);
+
+  var overviewFig = ee.Image(1).visualize({palette: ['ffffff']}).clip(WGEW_REGION)   // white background
+    .blend(ee.Image(1).visualize({palette: ['eeeeee']}).clip(WGEW_GEOM))           // light grey watershed
+    .blend(overviewCells.visualize(classVis))
+    .blend(wgewOutline.visualize({palette: ['000000']}))
+    .blend(droneOutline.visualize({palette: [DRONE_COLOR]}))
+    .blend(figure8Outline.visualize({palette: ['ff0000']}));
+
+  var linkLabel = function(text) {
+    var lbl = ui.Label(text + ': generating link...');
+    print(lbl);
+    return lbl;
+  };
+  var setLink = function(lbl, text) {
+    return function(url, err) {
+      if (err) { lbl.setValue(text + ' - link failed: ' + err); return; }
+      lbl.setValue(text + ' - click to open PNG');
+      lbl.setUrl(url);
+    };
+  };
+
+  var thumbParams = {region: FIG_REGION, dimensions: FIG_PX, crs: 'EPSG:32612', format: 'png'};
+
+  // (a) | (b) | (c)
+  var stripText = 'Figure: (a) | (b) | (c) side by side (figure8)';
+  ee.ImageCollection(figPanels.map(function(p) { return p.img; }))
+    .getFilmstripThumbURL(thumbParams, setLink(linkLabel(stripText), stripText));
+
+  // (d) WGEW overview
+  var ovText = overviewTitle + ' (' + OVERVIEW_CELL_M + ' m cells, red box = figure8, blue = WGEW_drone)';
+  overviewFig.getThumbURL({region: WGEW_REGION, dimensions: OVERVIEW_PX, crs: 'EPSG:32612', format: 'png'},
+                          setLink(linkLabel(ovText), ovText));
+
+  // One link per panel (a)-(c)
+  figPanels.forEach(function(p) {
+    p.img.getThumbURL(thumbParams, setLink(linkLabel(p.name), p.name));
+  });
+
+  print('figure8 area (km2):', PANEL_GEOM.area(1).divide(1e6));
+  print('WGEW area (km2):', WGEW_GEOM.area(1).divide(1e6));
+  print('Legend: Mesquite = pink (#ff1493), Creosote = yellow (#ffff00), ' +
+        'Other = transparent. (d): grey = WGEW, red box = area of (a)-(c), light blue = WGEW_drone boundary.');
+}
+
+
