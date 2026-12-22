@@ -1,0 +1,923 @@
+//Written by Cynthia L. Norton
+//RaBET Methodology Automation
+// Load the most recent NLCD dataset
+// Display the NLCD data
+//base layers such as NLCD, and ERU and creating NLCD mask
+// Load MLRA_35 CHM 3DEP tiles
+// Replace with your Earth Engine asset IDs (e.g., "users/username/MLRA_35_tile_1")
+
+var NLCDmask = NLCD.select("landcover").map(function(image){
+  return image.remap(
+    [35, 42, 43, 51, 52, 71, 72, 73, 74], // Classes for forest, shrubland, and dryland vegetation
+    [35, 42, 43, 51, 52, 71, 72, 73, 74]          // Assign 1 for forest, 2 for shrubland, 3 for dryland vegetation
+  );
+});
+
+Map.addLayer(NLCDmask, {
+  min: 35, 
+  max: 74, 
+  palette: ['0000FF', '66CCFF', '1E90FF', '006400','00FF00', 'BDB76B',  '8B4513', 'FFFF00', 
+  'FFD700', '00FF00']  // Colors for the 3 categories
+}, 'Forest, Shrubland, Dryland Vegetation',false);
+
+// Define the legend labels and corresponding colors
+var legendLabels = [
+  'Deciduous', 'Evergreen', 'Mixed','dwarf shrub','shrub','grass','sedge','lichen','moss'
+]; 
+
+Map.centerObject(NLCD.select("landcover"), 6);  // Center map on the NLCD dataset at zoom level 6
+Map.addLayer(NLCD.select("landcover"), {min: 0, max: 95, palette: [
+  '0000FF', '66CCFF', '1E90FF', '104E8B', '00008B', 'BDB76B', '006400', '8B4513', 'FFFF00', 
+  'FFD700', '00FF00', '32CD32', '228B22', '2E8B57', '98FB98', 'C8E6C9', '00FFFF', 
+  '87CEEB', 'D3D3D3', '708090', 'A9A9A9', 'C0C0C0'
+]}, 'NLCD',false);
+
+// Define the legend labels and corresponding colors
+var legendLabels = [
+  'Deciduous', 'Evergreen', 'Mixed','dwarf shrub','shrub','grass','sedge','lichen','moss'
+];
+
+var legendColors = ['0000FF', '66CCFF', '1E90FF', '006400','00FF00', 'BDB76B',  '8B4513', 'FFFF00', 
+  'FFD700', '00FF00'];
+/*
+// Function to create a legend
+var createLegend = function(labels, colors) {
+  var legend = ui.Panel({style: {position: 'bottom-left'}});
+  var title = ui.Label('Land Cover Classes');
+  legend.add(title);
+
+  var colorBar = ui.Panel([], ui.Panel.Layout.Flow('horizontal'));
+  for (var i = 0; i < labels.length; i++) {
+    var colorBox = ui.Label({
+      style: {
+        backgroundColor: '#' + colors[i],
+        padding: '8px',
+        margin: '2px'
+      }
+    });
+    var label = ui.Label(labels[i], {margin: '2px'});
+    colorBar.add(colorBox);
+    colorBar.add(label);
+  }
+
+  legend.add(colorBar);
+  return legend;
+};
+
+// Add the legend to the map
+var legend = createLegend(legendLabels, legendColors);
+Map.add(legend);
+
+*/
+
+  //Written by Cynthia L. Norton
+//RaBET Methodology Automation
+// Load the most recent NLCD dataset
+// Display the NLCD data
+//base layers such as NLCD, and ERU and creating NLCD mask
+var NLCDmask = NLCD.select("landcover").map(function(image){
+  return image.remap(
+    [41, 42, 43, 51, 52, 71, 72, 73, 74], // Classes for forest, shrubland, and dryland vegetation
+    [41, 42, 43, 51, 52, 71, 72, 73, 74]          // Assign 1 for forest, 2 for shrubland, 3 for dryland vegetation
+  );
+});
+
+Map.addLayer(NLCDmask, {
+  min: 41, 
+  max: 74, 
+  palette: ['0000FF', '66CCFF', '1E90FF', '006400','00FF00', 'BDB76B',  '8B4513', 'FFFF00', 
+  'FFD700', '00FF00']  // Colors for the 3 categories
+}, 'Forest, Shrubland, Dryland Vegetation',false);
+
+// Define the legend labels and corresponding colors
+var legendLabels = [
+  'Deciduous', 'Evergreen', 'Mixed','dwarf shrub','shrub','grass','sedge','lichen','moss'
+]; 
+
+//Map.centerObject(NLCD.select("landcover"), 6);  // Center map on the NLCD dataset at zoom level 6
+Map.addLayer(NLCD.select("landcover"), {min: 0, max: 95, palette: [
+  '0000FF', '66CCFF', '1E90FF', '104E8B', '00008B', 'BDB76B', '006400', '8B4513', 'FFFF00', 
+  'FFD700', '00FF00', '32CD32', '228B22', '2E8B57', '98FB98', 'C8E6C9', '00FFFF', 
+  '87CEEB', 'D3D3D3', '708090', 'A9A9A9', 'C0C0C0'
+]}, 'NLCD',false);
+
+// Define the legend labels and corresponding colors
+var legendLabels = [
+  'Deciduous', 'Evergreen', 'Mixed','dwarf shrub','shrub','grass','sedge','lichen','moss'
+];
+
+var legendColors = ['0000FF', '66CCFF', '1E90FF', '006400','00FF00', 'BDB76B',  '8B4513', 'FFFF00', 
+  'FFD700', '00FF00'];
+/*
+// Function to create a legend
+var createLegend = function(labels, colors) {
+  var legend = ui.Panel({style: {position: 'bottom-left'}});
+  var title = ui.Label('Land Cover Classes');
+  legend.add(title);
+
+  var colorBar = ui.Panel([], ui.Panel.Layout.Flow('horizontal'));
+  for (var i = 0; i < labels.length; i++) {
+    var colorBox = ui.Label({
+      style: {
+        backgroundColor: '#' + colors[i],
+        padding: '8px',
+        margin: '2px'
+      }
+    });
+    var label = ui.Label(labels[i], {margin: '2px'});
+    colorBar.add(colorBox);
+    colorBar.add(label);
+  }
+
+  legend.add(colorBar);
+  return legend;
+};
+
+// Add the legend to the map
+var legend = createLegend(legendLabels, legendColors);
+Map.add(legend);
+
+*/
+
+
+
+
+// ---- YOUR POINT ----
+var pt = ee.Geometry.Point([-109.977597,31.735595]);   // example (Tucson). Replace with your point.
+
+// ---- LOAD NAIP COLLECTION ----
+var naip = ee.ImageCollection("USDA/NAIP/DOQQ");
+
+// ---- FILTER BY POINT ----
+var naip_at_point = naip.filterBounds(pt);
+
+// ---- GET DISTINCT YEARS ----
+var years = naip_at_point
+  .aggregate_array('system:time_start')
+  .map(function(t) {
+    return ee.Date(t).get('year');
+  })
+  .distinct()
+  .sort();
+
+// ---- PRINT YEARS AND COUNT ----
+print('NAIP years available at this point:', years);
+print('Number of NAIP years:', years.length());
+
+// ---- OPTIONAL: Visual check on map ----
+Map.centerObject(pt, 14);
+Map.addLayer(pt, {color: 'red'}, 'Point', false);
+
+
+
+// ---- GET DISTINCT YEARS ----
+var years = naip_at_point
+  .aggregate_array('system:time_start')
+  .map(function(t) {
+    return ee.Date(t).get('year');
+  })
+  .distinct()
+  .sort();
+
+// ---- GET DISTINCT YEAR-MONTHS (e.g., "2019-06") ----
+var yearMonths = naip_at_point
+  .aggregate_array('system:time_start')
+  .map(function(t) {
+    return ee.Date(t).format('YYYY-MM');
+  })
+  .distinct()
+  .sort();
+
+// ---- MONTHS GROUPED BY YEAR (e.g., {"2019": ["Jun"], "2021": ["May","Jun"]}) ----
+var monthsByYear = ee.Dictionary.fromLists(
+  years.map(function(y) { return ee.Number(y).format('%d'); }),
+  years.map(function(y) {
+    return naip_at_point
+      .filter(ee.Filter.calendarRange(y, y, 'year'))
+      .aggregate_array('system:time_start')
+      .map(function(t) { return ee.Date(t).format('MM-MMM'); })  // "06-Jun" sorts correctly
+      .distinct()
+      .sort();
+  })
+);
+
+// ---- FULL ACQUISITION DATES ----
+var fullDates = naip_at_point
+  .aggregate_array('system:time_start')
+  .map(function(t) {
+    return ee.Date(t).format('YYYY-MM-dd');
+  })
+  .distinct()
+  .sort();
+
+// ---- PRINT ----
+print('NAIP years available at this point:', years);
+print('Number of NAIP years:', years.length());
+print('NAIP year-months:', yearMonths);
+print('NAIP months by year:', monthsByYear);
+print('NAIP acquisition dates:', fullDates);
+
+
+
+
+
+
+
+
+
+
+
+Map.addLayer(ERU_FS.select("b1"), {min: 0, max: 50, palette: [
+  'FF0000', 'FF7F00', 'FFFF00', '7FFF00', '00FF00', '00FF7F', '00FFFF', '007FFF', '0000FF', '7F00FF',
+  'FF00FF', 'FF007F', 'FF4500', 'FFD700', '8B4513', 'A52A2A', 'D2691E', 'FF6347', 'FFDAB9', 'F0E68C',
+  '98FB98', '3CB371', '32CD32', 'ADFF2F', '228B22', '00BFFF', '1E90FF', '4682B4', 'B0C4DE', '6495ED',
+  '8A2BE2', 'DA70D6', 'D8BFD8', 'FF1493', 'DB7093', 'C71585', 'FF6347', 'F4A460', 'D2B48C', 'FF8C00',
+  'FFD700', 'C0C0C0', 'A9A9A9', '808080', '708090', 'C8E6C9', 'D3D3D3', 'A2B5CD', 'F5DEB3', 'E0FFFF'
+]}, 'ERU', false);
+
+
+var MLRA35 = MLRA.filter(ee.Filter.inList('MLRARSYM', ['35']));
+
+// Add the filtered layer to the map
+Map.addLayer(MLRA35, {min: 0, max: 50, palette: [
+]}, 'MLRA 28A and 35', false);
+
+
+
+
+
+
+
+
+// Load the MLRA35_CHM image
+var MLRA35_CHM = ee.Image('projects/ee-cnorton1/assets/MLRA35_CHM');
+
+// Display
+Map.centerObject(MLRA35_CHM, 9);
+Map.addLayer(
+  MLRA35_CHM,
+  {min: 0, max: 15, palette: ['white','lightgreen','green','darkgreen']},
+  'MLRA35_CHM'
+);
+
+
+
+
+
+
+var MLRA_35_chmMask = MLRA35_CHM.gte(0.5).and(MLRA35_CHM.lte(25));
+
+
+
+
+
+
+
+
+
+
+
+
+//STEP1 - 
+//LOAD NAIP IMAGERY
+var NAIP_17 = ee.ImageCollection('USDA/NAIP/DOQQ')   //loads NAIP data
+                  .filter(ee.Filter.date('2016-01-01', '2017-12-31')) //CHANGE filter date
+                  //.filterBounds(WGEW) //filter bounds
+                  .map(function(image){return image/*.clip(WGEW)*/}) ; //clip MLRA
+                  
+var NAIP_19 = ee.ImageCollection('USDA/NAIP/DOQQ')   //loads NAIP data
+                  .filter(ee.Filter.date('2018-01-01', '2020-12-31')) //CHANGE filter date
+                  //.filterBounds(WGEW) //filter bounds
+                  .map(function(image){return image/*.clip(WGEW)*/}) ; //clip MLRA
+                  
+var NAIP_21 = ee.ImageCollection('USDA/NAIP/DOQQ')   //loads NAIP data
+                  .filter(ee.Filter.date('2021-01-01', '2024-12-31')) //CHANGE filter date
+                  //.filterBounds(WGEW) //filter bounds1
+                  .map(function(image){return image/*.clip(WGEW)*/}) ; //clip MLRA
+//Map.setCenter(-109.97425507863545,31.73672870369444,20)
+var NAIP_17_mosaic = NAIP_17.mosaic(); //mosaic naip data
+var NAIP_19_mosaic = NAIP_19.mosaic(); //mosaic naip data
+var NAIP_21_mosaic = NAIP_21.mosaic(); //mosaic naip data
+
+print('NAIP_17_mosaic: ', NAIP_17_mosaic); //print mosaic data
+
+//true color and false color composites
+var trueColor = NAIP_21.select(['R', 'G', 'B']); //select bands for visualization
+var falseColor = NAIP_17.select(['N', 'R', 'G']); //select bands for visualization
+var falseColor_19 = NAIP_19.select(['N', 'R', 'G']); //select bands for visualization
+var falseColor_21 = NAIP_21.select(['N', 'R', 'G']); //select bands for visualization
+
+var trueColorVis = { //plot visualization
+  min: 0.0,
+  max: 255.0,
+};
+var falseColorVis = {
+  bands: ['N', 'R', 'G'],
+  min: 0.0,
+  max: 255.0,
+};
+var ndviParams = {min: -1, max: 1, 
+palette: ['8B0000','FF0000', 'FF4500', 'FFFF00', '00FF00','008000', '006400']};//NDVI viz
+
+//Map.setCenter(-104.51984025512449,37.976575168335536, 15);//CHANGE to coordinates of every new MLRA
+Map.addLayer(trueColor, trueColorVis, 'NAIP True Color', false); //plot true color NAIP
+Map.addLayer(falseColor, falseColorVis, 'NAIP False Color', false); //plot true color NAIP
+Map.addLayer(falseColor_19, falseColorVis, 'NAIP False Color', false); //plot true color NAIP
+Map.addLayer(falseColor_21, falseColorVis, 'NAIP False Color', false); //plot true color NAIP
+
+
+// Mosaic the ImageCollection into one image
+var naip21_mosaic = NAIP_21.mosaic().select(['R', 'G', 'B']);
+
+var naip21_clip = naip21_mosaic.clip(figure5boundary);
+
+
+
+// ----------------------------
+// Select True Color bands
+// ----------------------------
+var naip21_trueColor = naip21_clip.select(['R', 'G', 'B']);
+
+// ----------------------------
+// Export to Google Drive (GeoTIFF)
+// ----------------------------
+Export.image.toDrive({
+  image: naip21_trueColor.clip(figure5boundary),
+  description: 'NAIP_2021_TrueColor_MLRA35',
+  folder: 'GEE_exports',
+  fileNamePrefix: 'NAIP_2021_TrueColor_MLRA35',
+  scale: 1,
+  crs: 'EPSG:32612',
+  maxPixels: 1e13,
+  fileFormat: 'GeoTIFF'
+});
+
+
+
+
+
+
+
+
+
+//NDVI for vizualization
+var addNDVI = function(image) {//each image in function will
+  var ndvi = image.normalizedDifference(['N', 'R']).rename('NDVI'); //this should run each image in collection through a indices equation and renaming them to the NDVI layer
+  return image.addBands(ndvi); //NDVI function for NAIP 
+};
+
+///new function for additional indices
+var addNDWI = function(image) {//each image in function will
+  var ndwi = image.normalizedDifference(['G', 'N']).rename('NDWI'); //this should run each image in collection through a indices equation and renaming them to the NDVI layer
+  return image.addBands(ndwi); //NDVI function for NAIP 
+};
+
+// Define a function to calculate EVI using expression
+var addEVI = function(image) {
+  // Constants for EVI calculation
+  var G = 2.5;
+  var C1 = 6;
+  var C2 = 7.5;
+  var L = 1;
+
+  // Calculate EVI using expression
+  var EVI = image.expression(
+    '(G * ((NIR - RED) / (NIR + C1 * RED - C2 * BLUE + L)))', {
+      'NIR': image.select('N'), // Assuming 'N' is the name of the Near-Infrared band
+      'RED': image.select('R'), // Assuming 'R' is the name of the Red band
+      'BLUE': image.select('B'), // Assuming 'B' is the name of the Blue band
+      'G': G,
+      'C1': C1,
+      'C2': C2,
+      'L': L
+  }).rename('EVI');
+
+  // Return the image with EVI added as a new band
+  return image.addBands(EVI);
+};
+
+// Define a function to calculate SAVI using expression
+var addSAVI = function(image) {
+  // Constants for SAVI calculation
+  var L = 0.5; // L is the soil adjustment factor, you can adjust it as needed
+
+  // Calculate SAVI using expression
+  var SAVI = image.expression(
+    '((NIR - RED) / (NIR + RED + L)) * (1 + L)', {
+      'NIR': image.select('N'), // Assuming 'N' is the name of the Near-Infrared band
+      'RED': image.select('R'), // Assuming 'R' is the name of the Red band
+      'L': L
+  }).rename('SAVI');
+
+  // Return the image with SAVI added as a new band
+  return image.addBands(SAVI);
+};
+
+// Define a function to calculate RVI using expression
+var addRVI = function(image) {
+  // Calculate RVI using expression
+  var RVI = image.expression(
+    '(RED / NIR)', {
+      'RED': image.select('R'), // Assuming 'R' is the name of the Red band
+      'NIR': image.select('N')  // Assuming 'N' is the name of the Near-Infrared band
+  }).rename('RVI');
+
+  // Return the image with RVI added as a new band
+  return image.addBands(RVI);
+};
+
+// Define a function to calculate DVI
+var addDVI = function(image) {
+  // Calculate DVI
+  var DVI = image.expression('(NIR - RED)', {
+    'NIR': image.select('N'), // Assuming 'N' is the name of the Near-Infrared band
+    'RED': image.select('R')  // Assuming 'R' is the name of the Red band
+  }).rename('DVI');
+
+  // Return the image with DVI added as a new band
+  return image.addBands(DVI);
+};
+
+// Define a function to calculate CIgreen
+var addCIgreen = function(image) {
+  // Calculate CIgreen
+  var CIgreen = image.expression('(NIR/GREEN) - 1', {
+    'NIR': image.select('N'),     // Assuming 'N' is the name of the Near-Infrared band
+    'GREEN': image.select('G')    // Assuming 'G' is the name of the Green band
+  }).rename('CIgreen');
+
+  // Return the image with CIgreen added as a new band
+  return image.addBands(CIgreen);
+};
+
+// Define a function to calculate GRVI
+var addGRVI = function(image) {
+  // Calculate GRVI
+  var GRVI = image.expression('((GREEN - RED) / (GREEN + RED))', {
+    'GREEN': image.select('G'), // Assuming 'G' is the name of the Green band
+    'RED': image.select('R')    // Assuming 'R' is the name of the Red band
+  }).rename('GRVI');
+
+  // Return the image with GRVI added as a new band
+  return image.addBands(GRVI);
+};
+
+// Define a function to calculate EXG
+var addEXG = function(image) {
+  // Calculate EXG
+  var EXG = image.expression('(2 * GREEN - (RED + BLUE))', {
+    'GREEN': image.select('G'), // Assuming 'G' is the name of the Green band
+    'RED': image.select('R'),   // Assuming 'R' is the name of the Red band
+    'BLUE': image.select('B')   // Assuming 'B' is the name of the Blue band
+  }).rename('EXG');
+
+  // Return the image with EXG added as a new band
+  return image.addBands(EXG);
+};
+
+// Define a function to calculate GLI
+var addGLI = function(image) {
+  // Calculate GLI
+  var GLI = image.expression('((2 * GREEN) - RED - BLUE) / ((2 * GREEN) + RED + BLUE)', {
+    'GREEN': image.select('G'), // Assuming 'G' is the name of the Green band
+    'RED': image.select('R'),   // Assuming 'R' is the name of the Red band
+    'BLUE': image.select('B')   // Assuming 'B' is the name of the Blue band
+  }).rename('GLI');
+
+  // Return the image with GLI added as a new band
+  return image.addBands(GLI);
+};
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+// Add all additional indices to NAIP_19 collection
+var NAIP_17_indices = NAIP_17.map(addNDVI).map(addNDWI).map(addSAVI).map(addRVI).map(addCIgreen).map(addGRVI).map(addEXG).map(addGLI);
+var NAIP_19_indices = NAIP_19.map(addNDVI).map(addNDWI).map(addSAVI).map(addRVI).map(addCIgreen).map(addGRVI).map(addEXG).map(addGLI);
+var NAIP_21_indices = NAIP_21.map(addNDVI).map(addNDWI).map(addSAVI).map(addRVI).map(addCIgreen).map(addGRVI).map(addEXG).map(addGLI);
+
+var NAIP_17_indices_mosaic = NAIP_17_indices.mosaic();//mosaic all images in collection, last collection date on top
+var NAIP_19_indices_mosaic = NAIP_19_indices.mosaic();//mosaic all images in collection, last collection date on top
+var NAIP_21_indices_mosaic = NAIP_21_indices.mosaic();//mosaic all images in collection, last collection date on top
+
+Map.addLayer(NAIP_17_indices_mosaic.select(['NDVI']), ndviParams, 'NAIP NDVI 2017',false); //visualizing the NDVI mosaic layer
+Map.addLayer(NAIP_17_indices_mosaic.select(['NDWI']), ndviParams, 'NAIP NDWI 2017',false); //visualizing the NDVI mosaic layer
+
+Map.addLayer(NAIP_19_indices_mosaic.select(['NDVI']), ndviParams, 'NAIP NDVI 2019',false); //visualizing the NDVI mosaic layer
+Map.addLayer(NAIP_19_indices_mosaic.select(['NDWI']), ndviParams, 'NAIP NDWI 2019',false); //visualizing the NDVI mosaic layer
+
+Map.addLayer(NAIP_21_indices_mosaic.select(['NDVI']), ndviParams, 'NAIP NDVI 2021',false); //visualizing the NDVI mosaic layer
+Map.addLayer(NAIP_21_indices_mosaic.select(['NDWI']), ndviParams, 'NAIP NDWI 2021',false); //visualizing the NDVI mosaic layer
+
+print(NAIP_17_indices, 'NAIPwithindices') //if you want to vizualize training data table, if more than 5000 training it wont be shown
+print(NAIP_17_indices, 'NAIP_mosaic_indices') //if you want to vizualize training data table, if more than 5000 training it wont be shown
+
+var NAIP_image = NAIP_17_indices_mosaic.addBands(NAIP_19_indices_mosaic).addBands(NAIP_21_indices_mosaic).toFloat();
+
+print(NAIP_image, 'NAIP_image') //if you want to vizualize training data table, if more than 5000 training it wont be shown
+
+
+
+
+
+
+
+var MLRA35_NAIP_CHM = NAIP_image.addBands(MLRA35_CHM).toFloat();
+
+
+
+
+
+
+
+
+
+// ---- CLASS DICTIONARY (SERVER-SIDE) ----
+var speciesToClass = ee.Dictionary({
+  'Unimportant': 0,
+  'Juniper': 1
+});
+
+// ---- FORCE JUNIPER LABEL ----
+var training_35_juniper = training_35_juniper.map(function(f) {
+  return f.set({
+    species: 'Juniper',
+    class: speciesToClass.get('Juniper')
+  });
+});
+var Unimportant = Unimportant.map(function(f) {
+  return f.set({
+    species: 'Unimportant',
+    class: speciesToClass.get('Unimportant')
+  });
+});
+
+
+// ---- MERGE ----
+var training_all = Unimportant.merge(training_35_juniper);
+
+// ---- LABEL SAFELY ----
+var training_35_labeled = training_all
+  .filter(ee.Filter.notNull(['species']))
+  .map(function(feature) {
+    var species = feature.get('species');
+    var classValue = speciesToClass.get(species);
+    return feature.set('class', classValue);
+  })
+  .filter(ee.Filter.notNull(['class']));
+
+
+
+Map.addLayer(training_35_labeled, {color: 'red'}, 'Labeled Training Points');
+//Map.centerObject(training_35_labeled, 10);  // Zoom to the features
+// Check class distribution after mapping
+var uniqueClasses = training_35_labeled.aggregate_histogram('class');
+print('MLRA_35 Class distribution (after mapping):', uniqueClasses);
+
+// 6. Standardize training features
+var modifyFeature = function(feature) {
+  return ee.Feature(feature.geometry()).set({
+    'class': feature.get('class'),
+    'system:index': feature.id()
+  });
+};
+
+var trainingPointsWithClass = training_35_labeled.map(modifyFeature);
+print('MLRA_35 Final training FeatureCollection with numeric classes:', trainingPointsWithClass.limit(10));
+print('MLRA_35 Training points count:', trainingPointsWithClass.size());
+
+// Count the number of training points per class
+var classCounts = trainingPointsWithClass.aggregate_histogram('class');
+print('MLRA_35 Training point count per class:', classCounts);
+var classCounts = trainingPointsWithClass.aggregate_histogram('species');
+print('MLRA_35 Training point count per species:', classCounts);
+
+
+print('MLRA_35 raster bounds:', MLRA35_NAIP_CHM.geometry());
+print('MLRA_35 Training points bounds:', trainingPointsWithClass.geometry());
+
+
+// ---------------------- MLRA_35_CHM --------------------------
+// 1. Get band names
+var MLRA_35_bands = MLRA35_NAIP_CHM.bandNames();
+
+// 2. Sample training data
+var MLRA_35_trainingSample = MLRA35_NAIP_CHM.sampleRegions({
+  collection: trainingPointsWithClass,
+  properties: ['class'],
+  scale: 1,
+  geometries: true
+});
+
+// 3. Train classifier
+var MLRA_35_classifier = ee.Classifier.smileRandomForest(50).train({
+  features: MLRA_35_trainingSample,
+  classProperty: 'class',
+  inputProperties: MLRA_35_bands
+});
+
+// 4. Classify the MLRA_35 image
+var MLRA_35_classified = MLRA35_NAIP_CHM.classify(MLRA_35_classifier);
+
+// 5. Mask with NLCDmask
+var MLRA_35_classifiedMask = NLCDmask.map(function(image) {
+  return MLRA_35_classified.mask(image);  // Replace with your region if different
+});
+var MLRA_35_classifiedMask_median = MLRA_35_classifiedMask.median();
+
+// 6. Accuracy assessment
+var MLRA_35_validation = MLRA_35_trainingSample.randomColumn('random');
+var MLRA_35_trainSet = MLRA_35_validation.filter(ee.Filter.lt('random', 0.7));
+var MLRA_35_testSet = MLRA_35_validation.filter(ee.Filter.gte('random', 0.7));
+
+var MLRA_35_trainedClassifier = ee.Classifier.smileRandomForest(50).train({
+  features: MLRA_35_trainSet,
+  classProperty: 'class',
+  inputProperties: MLRA_35_bands
+});
+
+var MLRA_35_validated = MLRA_35_testSet.classify(MLRA_35_trainedClassifier);
+var MLRA_35_confusionMatrix = MLRA_35_validated.errorMatrix('class', 'classification');
+print('Confusion Matrix (MLRA_35  - CHM):', MLRA_35_confusionMatrix);
+print('Overall Accuracy (MLRA_35  - CHM):', MLRA_35_confusionMatrix.accuracy());
+
+// Print user's accuracy (precision)
+print('User\'s Accuracy (MLRA_35  - CHM):', MLRA_35_confusionMatrix.consumersAccuracy());
+
+// Print producer's accuracy (recall)
+print('Producer\'s Accuracy (MLRA_35  - CHM):', MLRA_35_confusionMatrix.producersAccuracy());
+// 7. Apply CHM mask if available
+var MLRA_35_classified_masked = MLRA_35_classifiedMask_median.updateMask(MLRA_35_chmMask);  // Optional mask
+print(MLRA_35_classified,'MLRA_35 _classified')
+print(MLRA_35_classified_masked,'MLRA_35 _classified_masked')
+Map.addLayer(MLRA_35_classified_masked, 
+  {min: 0, max: 1, palette: ['white','green','blue']}, 
+  'MLRA_35  masked classification');
+
+
+
+
+
+
+// Show band importance for ONAQ
+var MLRA_35_classifier_importance = ee.Dictionary(MLRA_35_classifier.explain().get('importance'));
+print('Band Importance (NAIP-MLRA_35 ):', MLRA_35_classifier_importance);
+
+
+
+
+
+
+
+var k = 5;
+
+// Add fold assignment using random number
+var trainingWithFolds = MLRA_35_trainingSample.randomColumn('random')
+  .map(function(feature) {
+    var fold = ee.Number(feature.get('random')).multiply(k).floor();
+    return feature.set('fold', fold);
+  });
+
+
+
+
+
+
+var kfoldResults = ee.List.sequence(0, k - 1).map(function(foldIndex) {
+  foldIndex = ee.Number(foldIndex);
+
+  var testingFold = trainingWithFolds.filter(ee.Filter.eq('fold', foldIndex));
+  var trainingFolds = trainingWithFolds.filter(ee.Filter.neq('fold', foldIndex));
+
+  // Train
+  var classifier = ee.Classifier.smileRandomForest(50).train({
+    features: trainingFolds,
+    classProperty: 'class',
+    inputProperties: MLRA_35_bands
+  });
+
+  // Validate
+  var validated = testingFold.classify(classifier);
+  var cm = validated.errorMatrix('class', 'classification');
+
+  return ee.Dictionary({
+    fold: foldIndex,
+    accuracy: cm.accuracy(),
+    matrix: cm
+  });
+});
+
+print('K-Fold Cross-Validation Results: MLRA_35 ', kfoldResults);
+
+// Extract just the average accuracy
+var avgAccuracy = ee.List(kfoldResults).map(function(d) {
+  return ee.Dictionary(d).get('accuracy');
+}).reduce(ee.Reducer.mean());
+
+print('Average K-Fold Accuracy: MLRA_35 ', avgAccuracy);
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+var class2_only = MLRA_35_classified_masked
+  .updateMask(MLRA_35_classified_masked.eq(1));
+  
+Export.image.toDrive({
+  image: class2_only.byte(),
+  description: 'MLRA_35_class1_geometry7',
+  folder: 'GEE_exports',
+  fileNamePrefix: 'MLRA_35_class1_geometry7',
+  region: geometry7,
+  scale: 1,
+  crs: 'EPSG:32612',
+  maxPixels: 1e13
+});
+
+
+
+
+
+
+/*
+
+
+// =====================================================
+// SETTINGS
+// =====================================================
+
+// Tile size in meters (5 km is safe at 1 m resolution)
+var TILE_SIZE = 10000;
+
+var EXPORT_FOLDER = 'GEE_exports';
+var EXPORT_PREFIX = 'MLRA35_masked_class';
+
+// =====================================================
+// INPUTS
+// =====================================================
+
+var image = MLRA_35_classified_masked.byte();
+var aoi   = MLRA35.geometry();
+
+// Force projection (critical)
+var proj = ee.Projection('EPSG:32612').atScale(1);
+
+// =====================================================
+// BUILD GRID USING COVERINGGRID (ROBUST)
+// =====================================================
+
+var grid = aoi.coveringGrid(proj, TILE_SIZE);
+
+print('Tile count:', grid.size());
+
+// =====================================================
+// EXPORT TILES
+// =====================================================
+
+var gridList = grid.toList(grid.size());
+var n = grid.size().getInfo();  // safe: grid is small
+
+for (var i = 0; i < n; i++) {
+  var tile = ee.Feature(gridList.get(i));
+
+  Export.image.toDrive({
+    image: image,
+    description: EXPORT_PREFIX + '_tile_' + i,
+    folder: EXPORT_FOLDER,
+    fileNamePrefix: EXPORT_PREFIX + '_tile_' + i,
+    region: tile.geometry(),
+    scale: 1,
+    crs: 'EPSG:32612',
+    maxPixels: 1e13
+  });
+}
+
+
+
+
+
+
+
+
+
+*/
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+/*
+// 1. Stack predictor bands + class label
+var classImage = MLRA_35_classified.select('classification');
+var inputStack = WGEW_NAIP_CHM.addBands(classImage).clip(WGEW_drone);
+
+// 2. Stratified sampling
+var samples = inputStack.stratifiedSample({
+  numPoints: 300,
+  classBand: 'classification',
+  classValues: [0,1,2,3,4,5],
+  classPoints: [500,500,500,500,500,500],
+  scale: 1,
+  seed: 42,
+  geometries: true
+});
+print('Training sample size by class: MLRA_35 ', samples.aggregate_histogram('classification'));
+
+
+
+
+// 3. Split samples into training and testing
+var withRandom = samples.randomColumn('random');
+var trainSet = withRandom.filter(ee.Filter.lt('random', 0.8));
+var testSet = withRandom.filter(ee.Filter.gte('random', 0.8));
+
+// 4. Train classifier with correct classProperty
+var classifier = ee.Classifier.smileRandomForest(50).train({
+  features: trainSet,
+  classProperty: 'classification',       // <-- Use correct property name here
+  inputProperties: WGEW_NAIP_CHM.bandNames()
+});
+
+// 5. Classify full image
+var classified = WGEW_NAIP_CHM.classify(classifier).updateMask(WGEW_chmMask);
+
+// 6. Validate classifier
+var validated = testSet.classify(classifier);
+var confMatrix = validated.errorMatrix('classification', 'classification');
+print('Confusion Matrix:', confMatrix);
+print('Accuracy:', confMatrix.accuracy());
+
+// 7. Visualize results
+Map.addLayer(classified, 
+  {min: 0, max: 5, palette: ['white','blue','green','yellow','red','black']}, 
+  'MLRA_35 Upscaled Final Classification');
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+*/
+
+
+
